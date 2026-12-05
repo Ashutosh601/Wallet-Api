@@ -52,6 +52,25 @@ public class WalletService {
                 () -> depositInternal(id, amountPaise, providerReference));
     }
 
+    @Transactional
+    public boolean refundFromWallet(String id, long amountPaise, String providerReference, String idempotencyKey) {
+        RefundRequest request = new RefundRequest(id, amountPaise, providerReference);
+        return idempotencyStore.execute(idempotencyKey, "WALLET_REFUND", request, Boolean.class, 200,
+                () -> refundInternal(id, amountPaise, providerReference));
+    }
+
+    private boolean refundInternal(String id, long amountPaise, String providerReference) {
+        requirePositiveAmount(amountPaise);
+        WalletAccount account = lockWallet(parseId(id));
+        if (account.getBalancePaise() < amountPaise) return false;
+        account.setBalancePaise(account.getBalancePaise() - amountPaise);
+        walletAccountRepository.save(account);
+        WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
+                WalletTransaction.refund(account, amountPaise, providerReference));
+        ledgerWriter.record(transaction, account.getId(), LedgerWriter.CLEARING_ACCOUNT);
+        return true;
+    }
+
     private Wallet depositInternal(String id, long amountPaise, String providerReference) {
         requirePositiveAmount(amountPaise);
         WalletAccount account = lockWallet(parseId(id));
@@ -141,6 +160,7 @@ public class WalletService {
 
     public record TransferResult(Wallet from, Wallet to) { }
     private record DepositRequest(String walletId, long amountPaise, String providerReference) { }
+    private record RefundRequest(String walletId, long amountPaise, String providerReference) { }
     private record TransferRequest(String fromWalletId, String toWalletId, long amountPaise, String providerReference) { }
 
     public static class WalletNotFoundException extends RuntimeException {

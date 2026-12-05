@@ -58,6 +58,10 @@ class WalletDatabaseIntegrationTest {
 
     @Autowired private ApplicationContext applicationContext;
     @Autowired private TransactionHistoryController historyController;
+    @Autowired private BillingService billingService;
+    @Autowired private PaymentWebhookService paymentWebhookService;
+    @Autowired private MockPaymentProvider mockPaymentProvider;
+    @Autowired private PaymentReconciliationJob paymentReconciliationJob;
 
     @DynamicPropertySource
     static void registerDatabaseProperties(DynamicPropertyRegistry registry) {
@@ -352,6 +356,119 @@ class WalletDatabaseIntegrationTest {
         assertNotNull(firstPage.getContent().get(0).providerReference());
     }
 
+    @Test
+    void paymentFailureAndTimeoutDoNotSettleInvoiceOrCreateLedgerEntries() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView failed=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.FAILURE,"pay-fail-key");
+        assertEquals("FAILED",failed.status());
+        assertEquals("ISSUED",billingService.invoice(fixture.invoice.id()).status());
+        BillingService.PaymentView pending=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"pay-timeout-key");
+        assertEquals("PENDING",pending.status());
+        assertEquals(0,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals(0,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions",Integer.class));
+        BillingService.InvoiceView cancelled=billingService.createInvoice(fixture.customer.id(),
+                new BillingService.NewInvoice(100,"Cancelled example",LocalDate.now().plusDays(3)),null);
+        assertEquals("CANCELLED",billingService.cancelInvoice(cancelled.id()).status());
+        assertThrows(BillingService.BillingConflictException.class,()->billingService.initiatePayment(
+                cancelled.id(),MockPaymentProvider.Outcome.SUCCESS,"cancelled-invoice-payment"));
+    }
+
+    @Test
+    void webhookDuplicatesAndOutOfOrderEventsNeverSettleTwice() throws Exception {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView payment=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"pay-webhook-key");
+        java.time.Instant occurred=java.time.Instant.now();
+        PaymentWebhookService.Webhook success=new PaymentWebhookService.Webhook("evt-success-1",payment.providerReference(),null,
+                PaymentWebhookService.EventType.PAYMENT_SUCCEEDED,occurred);
+        CountDownLatch ready=new CountDownLatch(2),start=new CountDownLatch(1);
+        ExecutorService executor=Executors.newFixedThreadPool(2);
+        try {
+            List<Future<PaymentWebhookService.WebhookResult>> deliveries=new ArrayList<>();
+            for(int i=0;i<2;i++) deliveries.add(executor.submit(()->{
+                ready.countDown();
+                if(!start.await(10,TimeUnit.SECONDS)) throw new IllegalStateException("webhook start timed out");
+                return paymentWebhookService.handle(success);
+            }));
+            assertTrue(ready.await(10,TimeUnit.SECONDS)); start.countDown();
+            var first=deliveries.get(0).get(20,TimeUnit.SECONDS);
+            var second=deliveries.get(1).get(20,TimeUnit.SECONDS);
+            assertNotEquals(first.duplicate(),second.duplicate());
+            assertEquals("SUCCEEDED",first.duplicate()?second.paymentStatus():first.paymentStatus());
+        } finally { start.countDown(); executor.shutdownNow(); }
+        var stale=paymentWebhookService.handle(new PaymentWebhookService.Webhook("evt-old-failure",payment.providerReference(),null,
+                PaymentWebhookService.EventType.PAYMENT_FAILED,occurred.minusSeconds(20)));
+        assertEquals("IGNORED_STALE",stale.processingStatus());
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals("PAID",billingService.invoice(fixture.invoice.id()).status());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions WHERE transaction_type='DEPOSIT'",Integer.class));
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM payment_webhook_events WHERE processing_status='PROCESSED' AND event_type='PAYMENT_SUCCEEDED'",Integer.class));
+    }
+
+    @Test
+    void failedAndSuccessfulRefundRetriesAreIdempotentAndKeepLedgerBalanced() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView payment=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.SUCCESS,"pay-success-key");
+        BillingService.NewRefund failedRequest=new BillingService.NewRefund(100,MockPaymentProvider.Outcome.FAILURE);
+        BillingService.RefundView failed=billingService.refund(payment.id(),failedRequest,"refund-failed-key");
+        assertEquals("FAILED",failed.status());
+        assertEquals(failed,billingService.refund(payment.id(),failedRequest,"refund-failed-key"));
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+
+        BillingService.NewRefund successfulRequest=new BillingService.NewRefund(200,MockPaymentProvider.Outcome.SUCCESS);
+        BillingService.RefundView refunded=billingService.refund(payment.id(),successfulRequest,"refund-success-key");
+        assertEquals("REFUNDED",refunded.status());
+        assertEquals(refunded,billingService.refund(payment.id(),successfulRequest,"refund-success-key"));
+        assertEquals(300,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals("PARTIALLY_REFUNDED",billingService.invoice(fixture.invoice.id()).status());
+        assertEquals(2,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions",Integer.class));
+        assertEquals(0,jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM (SELECT ledger_transaction_id FROM ledger_entries GROUP BY ledger_transaction_id
+                HAVING count(*)<>2 OR count(*) FILTER(WHERE entry_type='DEBIT')<>1
+                   OR count(*) FILTER(WHERE entry_type='CREDIT')<>1
+                   OR sum(amount_paise) FILTER(WHERE entry_type='DEBIT')<>sum(amount_paise) FILTER(WHERE entry_type='CREDIT')) broken
+                """,Integer.class));
+        BillingService.NewRefund timedOutRequest=new BillingService.NewRefund(50,MockPaymentProvider.Outcome.TIMEOUT);
+        BillingService.RefundView timedOut=billingService.refund(payment.id(),timedOutRequest,"refund-timeout-key");
+        assertEquals("PENDING",timedOut.status());
+        mockPaymentProvider.resolveRefund(timedOut.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        assertEquals(1,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        assertEquals("REFUNDED",billingService.refundView(timedOut.id()).status());
+        assertEquals(250,walletService.getWallet(fixture.wallet.id()).balancePaise());
+    }
+
+    @Test
+    void scheduledReconciliationResolvesTimedOutPaymentFromMockProvider() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView pending=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"scheduled-payment-key");
+        mockPaymentProvider.resolvePayment(pending.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        assertEquals(1,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        assertEquals("SUCCEEDED",billingService.payment(pending.id()).status());
+        assertEquals("PAID",billingService.invoice(fixture.invoice.id()).status());
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+    }
+
+    @Test
+    void billingAndPaymentEndpointsCreateAndSettleInvoiceOverHttp() throws Exception {
+        String walletId=idFrom(mockMvc.perform(post("/api/wallets")).andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString());
+        String customerJson=mockMvc.perform(post("/api/customers").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"displayName\":\"Example Customer\",\"email\":\"phase3@example.test\",\"walletId\":\""+walletId+"\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        String customerId=idFrom(customerJson);
+        String invoiceJson=mockMvc.perform(post("/api/customers/{id}/invoices",customerId)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"amountPaise\":500,\"description\":\"Demo invoice\",\"dueDate\":\""+java.time.LocalDate.now().plusDays(5)+"\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        String invoiceId=idFrom(invoiceJson);
+        String paymentJson=mockMvc.perform(post("/api/invoices/{id}/payments",invoiceId)
+                        .header("Idempotency-Key","http-payment-key").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"outcome\":\"SUCCESS\"}"))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                .andReturn().getResponse().getContentAsString();
+        assertNotNull(idFrom(paymentJson));
+        assertEquals(500,walletService.getWallet(walletId).balancePaise());
+        assertEquals("PAID",billingService.invoice(java.util.UUID.fromString(invoiceId)).status());
+    }
+
     private void runOpposingTransfers(CountDownLatch ready, CountDownLatch start,
                                       String sourceId, String destinationId, int count) {
         ready.countDown();
@@ -392,6 +509,17 @@ class WalletDatabaseIntegrationTest {
     private Page<TransactionHistoryController.HistoryItem> transactionsPage(String id) {
         return historyController.history(java.util.UUID.fromString(id), 0, 1);
     }
+
+    private BillingFixture billingFixture() {
+        Wallet wallet=walletService.createWallet();
+        BillingService.CustomerView customer=billingService.createCustomer(new BillingService.NewCustomer(
+                "Test Customer","customer-"+java.util.UUID.randomUUID()+"@example.test",wallet.id()));
+        BillingService.InvoiceView invoice=billingService.createInvoice(customer.id(),new BillingService.NewInvoice(
+                500,"Integration test invoice",LocalDate.now().plusDays(7)),null);
+        return new BillingFixture(wallet,customer,invoice);
+    }
+
+    private record BillingFixture(Wallet wallet,BillingService.CustomerView customer,BillingService.InvoiceView invoice) { }
 
     private static PostgreSQLContainer startContainerWhenNoExternalDatabaseIsConfigured() {
         if (EXTERNAL_DATABASE_URL != null) {

@@ -42,6 +42,23 @@ public class ApiExceptionHandler {
         return response(HttpStatus.NOT_FOUND, exception.getMessage());
     }
 
+    @ExceptionHandler({BillingService.CustomerNotFoundException.class, BillingService.InvoiceNotFoundException.class,
+            BillingService.PaymentNotFoundException.class, BillingService.RefundNotFoundException.class})
+    ResponseEntity<ErrorResponse> billingNotFound(RuntimeException exception) {
+        return response(HttpStatus.NOT_FOUND, exception.getMessage());
+    }
+
+    @ExceptionHandler({BillingService.BillingConflictException.class, BillingService.DuplicateCustomerException.class,
+            PaymentWebhookService.WebhookConflictException.class})
+    ResponseEntity<ErrorResponse> billingConflict(RuntimeException exception) {
+        return response(HttpStatus.CONFLICT, exception.getMessage());
+    }
+
+    @ExceptionHandler(PaymentWebhookService.InvalidWebhookException.class)
+    ResponseEntity<ErrorResponse> invalidWebhook(PaymentWebhookService.InvalidWebhookException exception) {
+        return response(HttpStatus.BAD_REQUEST, exception.getMessage());
+    }
+
     @ExceptionHandler(ArithmeticException.class)
     ResponseEntity<ErrorResponse> overflow(ArithmeticException exception) {
         return response(HttpStatus.CONFLICT, "Wallet balance would exceed the maximum supported amount");

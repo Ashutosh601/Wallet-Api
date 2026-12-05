@@ -72,6 +72,10 @@ public class WalletTransaction {
                 providerReference);
     }
 
+    public static WalletTransaction refund(WalletAccount wallet, long amountPaise, String providerReference) {
+        return new WalletTransaction(WalletTransactionType.REFUND, wallet, wallet, amountPaise, providerReference);
+    }
+
     public UUID getId() {
         return id;
     }
