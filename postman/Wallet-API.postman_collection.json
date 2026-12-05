@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Wallet Billing and Reconciliation API",
-    "description": "Local portfolio demo. Uses simulated payments and paise amounts only.",
+    "description": "Wallet, billing, payment and reconciliation API. Payments are simulated and use integer paise.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
