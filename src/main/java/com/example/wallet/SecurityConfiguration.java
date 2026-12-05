@@ -20,6 +20,8 @@ public class SecurityConfiguration {
                 .sessionManagement(session->session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth->auth
                         .requestMatchers("/api/auth/register","/api/auth/login","/api/webhooks/mock-payments").permitAll()
+                        .requestMatchers("/v3/api-docs/**","/swagger-ui/**","/swagger-ui.html","/actuator/health").permitAll()
+                        .requestMatchers("/actuator/**").hasRole("ADMIN")
                         .requestMatchers("/api/reconciliations/**").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST,"/api/customers").hasRole("ADMIN")
                         .anyRequest().authenticated())

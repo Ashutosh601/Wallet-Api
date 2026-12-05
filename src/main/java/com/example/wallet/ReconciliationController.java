@@ -10,8 +10,10 @@ import org.springframework.web.bind.annotation.*;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 
 @RestController
+@SecurityRequirement(name="bearerAuth")
 @RequestMapping("/api/reconciliations")
 public class ReconciliationController {
     private final ReconciliationService service;

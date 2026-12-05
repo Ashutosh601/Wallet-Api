@@ -11,14 +11,16 @@ public class WalletService {
     private final WalletTransactionRepository walletTransactionRepository;
     private final LedgerWriter ledgerWriter;
     private final IdempotencyStore idempotencyStore;
+    private final FinancialMetrics metrics;
 
     public WalletService(WalletAccountRepository walletAccountRepository,
                          WalletTransactionRepository walletTransactionRepository,
-                         LedgerWriter ledgerWriter, IdempotencyStore idempotencyStore) {
+                         LedgerWriter ledgerWriter, IdempotencyStore idempotencyStore,FinancialMetrics metrics) {
         this.walletAccountRepository = walletAccountRepository;
         this.walletTransactionRepository = walletTransactionRepository;
         this.ledgerWriter = ledgerWriter;
         this.idempotencyStore = idempotencyStore;
+        this.metrics=metrics;
     }
 
     @Transactional
@@ -68,6 +70,7 @@ public class WalletService {
         WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
                 WalletTransaction.refund(account, amountPaise, providerReference));
         ledgerWriter.record(transaction, account.getId(), LedgerWriter.CLEARING_ACCOUNT);
+        metrics.transactionPosted("REFUND",amountPaise);
         return true;
     }
 
@@ -80,6 +83,7 @@ public class WalletService {
         WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
                 WalletTransaction.deposit(account, amountPaise, providerReference));
         ledgerWriter.record(transaction, LedgerWriter.CLEARING_ACCOUNT, account.getId());
+        metrics.transactionPosted("DEPOSIT",amountPaise);
         return toWallet(account);
     }
 
@@ -127,6 +131,7 @@ public class WalletService {
         WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
                 WalletTransaction.transfer(source, destination, amountPaise, providerReference));
         ledgerWriter.record(transaction, source.getId(), destination.getId());
+        metrics.transactionPosted("TRANSFER",amountPaise);
 
         return new TransferResult(toWallet(source), toWallet(destination));
     }

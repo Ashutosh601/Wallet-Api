@@ -11,11 +11,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 
 import java.time.LocalDate;
 import java.util.UUID;
 
 @RestController
+@SecurityRequirement(name="bearerAuth")
 public class BillingController {
     private final BillingService billing;
     private final WalletAccessService access;

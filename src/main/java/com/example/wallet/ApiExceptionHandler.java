@@ -81,6 +81,11 @@ public class ApiExceptionHandler {
         return response(HttpStatus.TOO_MANY_REQUESTS,exception.getMessage());
     }
 
+    @ExceptionHandler(IdempotentEventReceiptService.EventPayloadConflictException.class)
+    ResponseEntity<ErrorResponse> eventConflict(IdempotentEventReceiptService.EventPayloadConflictException exception){
+        return response(HttpStatus.CONFLICT,exception.getMessage());
+    }
+
     @ExceptionHandler(ArithmeticException.class)
     ResponseEntity<ErrorResponse> overflow(ArithmeticException exception) {
         return response(HttpStatus.CONFLICT, "Wallet balance would exceed the maximum supported amount");

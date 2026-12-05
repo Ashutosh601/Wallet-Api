@@ -3,6 +3,7 @@ package com.example.wallet;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.RepeatedTest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -10,6 +11,8 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.domain.Page;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -74,6 +77,8 @@ class WalletDatabaseIntegrationTest {
     @Autowired private LocalOutboxPublisher localOutboxPublisher;
     @Autowired private DatabaseLeaseService databaseLeaseService;
     @Autowired private OutboxService outboxService;
+    @Autowired private IdempotentEventReceiptService eventReceipts;
+    @Autowired private PlatformTransactionManager transactionManager;
 
     @DynamicPropertySource
     static void registerDatabaseProperties(DynamicPropertyRegistry registry) {
@@ -99,7 +104,7 @@ class WalletDatabaseIntegrationTest {
     void clearDatabase() {
         jdbcTemplate.execute("TRUNCATE reconciliation_batches, payment_webhook_events, payment_refunds, payment_attempts, " +
                 "invoices, billing_customers, wallet_owners, app_users, mock_provider_operations, " +
-                "local_event_deliveries, outbox_events, payment_reconciliation_leases, ledger_entries, " +
+                "local_event_deliveries, event_consumer_receipts, outbox_events, payment_reconciliation_leases, ledger_entries, " +
                 "ledger_transactions, idempotency_records, wallet_transactions, wallet_accounts CASCADE");
         jdbcTemplate.update("INSERT INTO ledger_accounts(id, wallet_id, account_type) VALUES (?, NULL, 'EXTERNAL_CLEARING') " +
                         "ON CONFLICT (id) DO NOTHING", LedgerWriter.CLEARING_ACCOUNT);
@@ -195,7 +200,7 @@ class WalletDatabaseIntegrationTest {
         assertEquals(0, walletService.getWallet(wallet.id()).balancePaise());
     }
 
-    @Test
+    @RepeatedTest(3)
     void concurrentWithdrawalsNeverOverspendOrCreateMoney() throws Exception {
         Wallet source = walletService.createWallet();
         Wallet destination = walletService.createWallet();
@@ -239,7 +244,7 @@ class WalletDatabaseIntegrationTest {
         }
     }
 
-    @Test
+    @RepeatedTest(3)
     void opposingTransfersCompleteWithoutDeadlockAndPreserveTotal() throws Exception {
         Wallet first = walletService.createWallet();
         Wallet second = walletService.createWallet();
@@ -388,6 +393,25 @@ class WalletDatabaseIntegrationTest {
         assertEquals("CANCELLED",billingService.cancelInvoice(cancelled.id()).status());
         assertThrows(BillingService.BillingConflictException.class,()->billingService.initiatePayment(
                 cancelled.id(),MockPaymentProvider.Outcome.SUCCESS,"cancelled-invoice-payment"));
+    }
+
+    @Test
+    void providerSuccessSurvivesLocalRollbackAndSameIdempotencyKeyRecoversExactlyOnce() {
+        BillingFixture fixture=billingFixture();
+        mockPaymentProvider.failNextLocalPersistenceAfterProviderSuccess();
+        assertThrows(MockPaymentProvider.SimulatedLocalPersistenceFailure.class,()->billingService.initiatePayment(
+                fixture.invoice.id(),MockPaymentProvider.Outcome.SUCCESS,"provider-accepted-local-failed"));
+        assertEquals(0,jdbcTemplate.queryForObject("SELECT count(*) FROM payment_attempts",Integer.class));
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM mock_provider_operations WHERE operation_type='PAYMENT'",Integer.class));
+        assertEquals(0,walletService.getWallet(fixture.wallet.id()).balancePaise());
+
+        BillingService.PaymentView recovered=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.SUCCESS,
+                "provider-accepted-local-failed");
+        assertEquals("SUCCEEDED",recovered.status());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM payment_attempts",Integer.class));
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM mock_provider_operations WHERE operation_type='PAYMENT'",Integer.class));
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals(2,jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries",Integer.class));
     }
 
     @Test
@@ -550,13 +574,15 @@ class WalletDatabaseIntegrationTest {
         assertEquals(MockPaymentProvider.Outcome.SUCCESS,new MockPaymentProvider(jdbcTemplate).lookupPayment(pending.providerReference()));
     }
 
-    @Test
+    @RepeatedTest(3)
     void outboxRetriesAfterFailureAndDatabaseLeaseAllowsOnlyOneInstance() throws Exception {
         java.util.UUID event=outboxService.record(java.util.UUID.randomUUID(),"TEST_EVENT",java.util.Map.of("value",1));
         localOutboxPublisher.failNextPublish();
         assertEquals(0,outboxRelay.processBatch());
         assertEquals(1,jdbcTemplate.queryForObject("SELECT attempt_count FROM outbox_events WHERE event_id=?",Integer.class,event));
+        assertTrue(jdbcTemplate.queryForObject("SELECT next_attempt_at>CURRENT_TIMESTAMP FROM outbox_events WHERE event_id=?",Boolean.class,event));
         assertNull(jdbcTemplate.queryForObject("SELECT published_at FROM outbox_events WHERE event_id=?",java.sql.Timestamp.class,event));
+        jdbcTemplate.update("UPDATE outbox_events SET next_attempt_at=CURRENT_TIMESTAMP WHERE event_id=?",event);
         assertEquals(1,outboxRelay.processBatch());
         assertNotNull(jdbcTemplate.queryForObject("SELECT published_at FROM outbox_events WHERE event_id=?",java.sql.Timestamp.class,event));
         assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM local_event_deliveries WHERE event_id=?",Integer.class,event));
@@ -571,9 +597,63 @@ class WalletDatabaseIntegrationTest {
         }finally{start.countDown();pool.shutdownNow();}
     }
 
+    @Test
+    void databaseEventConsumerDeduplicatesAndRejectsEventIdPayloadReuse(){
+        java.util.UUID id=outboxService.record(java.util.UUID.randomUUID(),"TEST_EVENT",java.util.Map.of("type","TRANSFERRED"));
+        assertTrue(eventReceipts.consume(id,"{\"type\":\"TRANSFERRED\"}"));
+        assertFalse(eventReceipts.consume(id,"{\"type\":\"TRANSFERRED\"}"));
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM event_consumer_receipts WHERE event_id=?",Integer.class,id));
+        assertThrows(IdempotentEventReceiptService.EventPayloadConflictException.class,
+                ()->eventReceipts.consume(id,"{\"type\":\"REFUNDED\"}"));
+    }
+
+    @Test
+    void apiDocumentationHealthAndMetricsEndpointsRespectAccessPolicy() throws Exception {
+        mockMvc.perform(get("/actuator/health").header("X-Correlation-ID","trace-test-42"))
+                .andExpect(status().isOk()).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Correlation-ID","trace-test-42"));
+        mockMvc.perform(get("/v3/api-docs")).andExpect(status().isOk()).andExpect(jsonPath("$.info.title").value("Wallet Billing and Reconciliation API"));
+        mockMvc.perform(get("/actuator/prometheus")).andExpect(status().isUnauthorized());
+        String admin="Bearer "+tokenService.issue(new AppPrincipal(java.util.UUID.randomUUID(),"metrics-admin@example.test","ADMIN")).value();
+        mockMvc.perform(get("/actuator/prometheus").header("Authorization",admin)).andExpect(status().isOk());
+    }
+
+    @RepeatedTest(3)
+    void optimisticVersionDetectsLostUpdateWhilePessimisticDepositsSerialize() throws Exception {
+        Wallet optimistic=walletService.createWallet();
+        CountDownLatch loaded=new CountDownLatch(2),release=new CountDownLatch(1);
+        ExecutorService workers=Executors.newFixedThreadPool(2);
+        try{
+            List<Future<Boolean>> updates=new ArrayList<>();
+            for(int i=0;i<2;i++)updates.add(workers.submit(()->{
+                try{return new TransactionTemplate(transactionManager).execute(status->{
+                    WalletAccount entity=walletAccountRepository.findById(java.util.UUID.fromString(optimistic.id())).orElseThrow();
+                    entity.setBalancePaise(entity.getBalancePaise()+1);loaded.countDown();
+                    try{if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("optimistic race gate timed out");}
+                    catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}
+                    return walletAccountRepository.saveAndFlush(entity).getBalancePaise()==1;
+                });}catch(org.springframework.orm.ObjectOptimisticLockingFailureException expected){return false;}
+            }));
+            assertTrue(loaded.await(10,TimeUnit.SECONDS));release.countDown();
+            long successes=updates.stream().filter(f->getWithin(f,Duration.ofSeconds(20))).count();
+            assertEquals(1,successes);assertEquals(1,walletService.getWallet(optimistic.id()).balancePaise());
+        }finally{release.countDown();workers.shutdownNow();}
+
+        Wallet pessimistic=walletService.createWallet();CountDownLatch ready=new CountDownLatch(2),start=new CountDownLatch(1);
+        ExecutorService deposits=Executors.newFixedThreadPool(2);
+        try{
+            Future<?> first=deposits.submit(()->{ready.countDown();await(start);walletService.deposit(pessimistic.id(),1);});
+            Future<?> second=deposits.submit(()->{ready.countDown();await(start);walletService.deposit(pessimistic.id(),1);});
+            assertTrue(ready.await(5,TimeUnit.SECONDS));start.countDown();first.get(20,TimeUnit.SECONDS);second.get(20,TimeUnit.SECONDS);
+            assertEquals(2,walletService.getWallet(pessimistic.id()).balancePaise());
+            assertEquals(2,jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries e JOIN ledger_accounts a ON a.id=e.ledger_account_id WHERE a.wallet_id=?",Integer.class,java.util.UUID.fromString(pessimistic.id())));
+        }finally{start.countDown();deposits.shutdownNow();}
+    }
+
     private AuthService.AuthResponse registerUser(String email) {
         return authService.register(new AuthService.RegisterRequest("Integration Customer",email,"correct-horse-battery-staple"));
     }
+    private static void await(CountDownLatch latch){try{if(!latch.await(10,TimeUnit.SECONDS))throw new IllegalStateException("concurrency gate timed out");}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}}
     private String bearer(AuthService.AuthResponse user){return "Bearer "+user.accessToken();}
 
     private void runOpposingTransfers(CountDownLatch ready, CountDownLatch start,

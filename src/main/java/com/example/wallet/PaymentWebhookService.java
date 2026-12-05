@@ -19,8 +19,9 @@ public class PaymentWebhookService {
     private final WalletService wallets;
     private final ObjectMapper mapper;
     private final OutboxService outbox;
+    private final FinancialMetrics metrics;
 
-    public PaymentWebhookService(JdbcTemplate jdbc,WalletService wallets,ObjectMapper mapper,OutboxService outbox){this.jdbc=jdbc;this.wallets=wallets;this.mapper=mapper;this.outbox=outbox;}
+    public PaymentWebhookService(JdbcTemplate jdbc,WalletService wallets,ObjectMapper mapper,OutboxService outbox,FinancialMetrics metrics){this.jdbc=jdbc;this.wallets=wallets;this.mapper=mapper;this.outbox=outbox;this.metrics=metrics;}
 
     @Transactional
     public WebhookResult handle(Webhook event) {
@@ -99,6 +100,7 @@ public class PaymentWebhookService {
         }
         jdbc.update("UPDATE payment_webhook_events SET processing_status=? WHERE event_id=?",processing,event.eventId());
         outbox.record(attempt.id,"PAYMENT_WEBHOOK_"+processing,new WebhookAudit(event.eventId(),event.type(),processing,attempt.id,refund==null?null:refund.id));
+        metrics.webhookHandled(processing);
         return new WebhookResult(false,processing,attempt.status,refund==null?null:refund.status);
     }
 

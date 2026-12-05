@@ -18,6 +18,7 @@ public class LocalLoginRateLimiter implements LoginRateLimiter {
             if(current==null||now-current.started>=windowMillis){requestCount.set(1);return new Window(now,new AtomicInteger(1));}
             requestCount.set(current.count.incrementAndGet());return current;
         });
+        if(windows.size()>4096)windows.entrySet().removeIf(entry->now-entry.getValue().started>=windowMillis);
         return requestCount.get()<=limit;
     }
     private record Window(long started,AtomicInteger count) { }

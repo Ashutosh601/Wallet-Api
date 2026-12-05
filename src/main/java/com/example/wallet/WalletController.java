@@ -6,8 +6,10 @@ import jakarta.validation.constraints.Positive;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 
 @RestController
+@SecurityRequirement(name="bearerAuth")
 @RequestMapping("/api/wallets")
 public class WalletController {
     private final WalletService walletService;

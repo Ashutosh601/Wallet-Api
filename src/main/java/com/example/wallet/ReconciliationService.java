@@ -10,7 +10,8 @@ import java.util.*;
 @Service
 public class ReconciliationService {
     private final JdbcTemplate jdbc;
-    public ReconciliationService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    private final ReconciliationReportCache cache;
+    public ReconciliationService(JdbcTemplate jdbc,ReconciliationReportCache cache) { this.jdbc = jdbc;this.cache=cache; }
 
     @Transactional
     public Report reconcile(Request request) {
@@ -70,11 +71,14 @@ public class ReconciliationService {
         String status = discrepancyCount == 0 ? "MATCHED" : "DISCREPANCIES";
         jdbc.update("UPDATE reconciliation_batches SET total_items=?,matched_items=?,discrepancy_count=?,status=?,statement_total_paise=?,matched_total_paise=? WHERE id=?",
                 request.entries().size(), matched, discrepancyCount, status, statementTotal, matchedTotal, batch);
-        return get(batch);
+        return selectReport(batch);
     }
 
     @Transactional(readOnly = true)
     public Report get(UUID id) {
+        return cache.get(id).orElseGet(()->{Report report=selectReport(id);cache.put(report);return report;});
+    }
+    private Report selectReport(UUID id){
         List<Report> rows = jdbc.query("SELECT id,provider,statement_date,total_items,matched_items,discrepancy_count,status,created_at,statement_total_paise,matched_total_paise FROM reconciliation_batches WHERE id=?",
                 (rs,n) -> new Report((UUID) rs.getObject(1), rs.getString(2), rs.getObject(3, LocalDate.class), rs.getInt(4),rs.getInt(5),rs.getInt(6),rs.getString(7),rs.getObject(8,java.time.OffsetDateTime.class).toInstant(),rs.getLong(9),rs.getLong(10)), id);
         if (rows.isEmpty()) throw new ReconciliationNotFoundException(id);

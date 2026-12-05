@@ -96,15 +96,15 @@ public class BillingService {
     @Transactional
     public PaymentView initiatePayment(UUID invoiceId, MockPaymentProvider.Outcome outcome,String key) {
         PaymentRequest request=new PaymentRequest(invoiceId,outcome);
-        return idempotency.execute(key,"INITIATE_PAYMENT",request,PaymentView.class,202,()->initiatePaymentInternal(invoiceId,outcome));
+        return idempotency.execute(key,"INITIATE_PAYMENT",request,PaymentView.class,202,()->initiatePaymentInternal(invoiceId,outcome,key));
     }
 
-    private PaymentView initiatePaymentInternal(UUID invoiceId,MockPaymentProvider.Outcome outcome) {
+    private PaymentView initiatePaymentInternal(UUID invoiceId,MockPaymentProvider.Outcome outcome,String key) {
         InvoiceView invoice=lockInvoice(invoiceId);
         if(!"ISSUED".equals(invoice.status())) throw new BillingConflictException("Invoice is not payable");
         if(jdbc.queryForObject("SELECT count(*) FROM payment_attempts WHERE invoice_id=? AND status='PENDING'",Integer.class,invoiceId)>0)
             throw new BillingConflictException("A payment attempt is already pending");
-        UUID id=UUID.randomUUID(); String reference=provider.startPayment(id,outcome);
+        UUID id=operationId("payment",key); String reference=provider.startPayment(id,outcome); provider.afterProviderAccepted();
         jdbc.update("INSERT INTO payment_attempts(id,invoice_id,provider_reference,amount_paise,status,requested_mock_outcome) VALUES (?,?,?,?,'PENDING',?)",
                 id,invoiceId,reference,invoice.amountPaise(),outcome.name());
         outbox.record(id,"PAYMENT_INITIATED",java.util.Map.of("paymentId",id,"invoiceId",invoiceId,"providerReference",reference,"outcome",outcome));
@@ -127,16 +127,16 @@ public class BillingService {
     @Transactional
     public RefundView refund(UUID paymentId,NewRefund request,String key) {
         RefundRequest fingerprint=new RefundRequest(paymentId,request.amountPaise(),request.outcome());
-        return idempotency.execute(key,"REFUND",fingerprint,RefundView.class,202,()->refundInternal(paymentId,request));
+        return idempotency.execute(key,"REFUND",fingerprint,RefundView.class,202,()->refundInternal(paymentId,request,key));
     }
 
-    private RefundView refundInternal(UUID paymentId,NewRefund request) {
+    private RefundView refundInternal(UUID paymentId,NewRefund request,String key) {
         PaymentView payment=lockPayment(paymentId);
         if(!"SUCCEEDED".equals(payment.status())) throw new BillingConflictException("Only a successful payment can be refunded");
         if(request.amountPaise()<=0) throw new WalletService.InvalidAmountException();
         long reserved=jdbc.queryForObject("SELECT COALESCE(sum(amount_paise),0) FROM payment_refunds WHERE payment_attempt_id=? AND status IN ('PENDING','REFUNDED')",Long.class,paymentId);
         if(Math.addExact(reserved,request.amountPaise())>payment.amountPaise()) throw new BillingConflictException("Refund amount exceeds the unrefunded payment amount");
-        UUID id=UUID.randomUUID(); String reference=provider.startRefund(id,request.outcome());
+        UUID id=operationId("refund",key); String reference=provider.startRefund(id,request.outcome()); provider.afterProviderAccepted();
         jdbc.update("INSERT INTO payment_refunds(id,payment_attempt_id,provider_reference,amount_paise,status) VALUES (?,?,?,?,'PENDING')",
                 id,paymentId,reference,request.amountPaise());
         outbox.record(id,"REFUND_REQUESTED",java.util.Map.of("refundId",id,"paymentId",paymentId,"amountPaise",request.amountPaise(),"outcome",request.outcome()));
@@ -169,6 +169,7 @@ public class BillingService {
     private InvoiceView mapInvoice(java.sql.ResultSet rs,int n)throws java.sql.SQLException{return new InvoiceView(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getLong(3),rs.getString(4),rs.getObject(5,LocalDate.class),rs.getString(6),rs.getObject(7,java.time.OffsetDateTime.class).toInstant(),instant(rs.getObject(8,java.time.OffsetDateTime.class)));}
     private static Instant instant(java.time.OffsetDateTime value){return value==null?null:value.toInstant();}
     private static void checkPage(int page,int size){if(page<0||size<1||size>100)throw new TransactionHistoryController.InvalidPageException();}
+    private static UUID operationId(String kind,String key){return key==null?UUID.randomUUID():UUID.nameUUIDFromBytes(("wallet-"+kind+":"+key).getBytes(java.nio.charset.StandardCharsets.UTF_8));}
 
     public record NewCustomer(String displayName,String email,String walletId) { }
     public record NewInvoice(long amountPaise,String description,LocalDate dueDate) { }
