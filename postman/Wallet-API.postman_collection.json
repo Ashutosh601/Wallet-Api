@@ -1,0 +1,26 @@
+{
+  "info": {
+    "name": "Wallet Billing and Reconciliation API",
+    "description": "Local portfolio demo. Uses simulated payments and paise amounts only.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "baseUrl", "value": "http://localhost:8080"},
+    {"key": "token", "value": ""},
+    {"key": "walletId", "value": ""},
+    {"key": "destinationWalletId", "value": ""},
+    {"key": "customerId", "value": ""},
+    {"key": "invoiceId", "value": ""},
+    {"key": "paymentId", "value": ""}
+  ],
+  "item": [
+    {"name": "Register customer", "request": {"method": "POST", "header": [{"key": "Content-Type", "value": "application/json"}], "url": "{{baseUrl}}/api/auth/register", "body": {"mode": "raw", "raw": "{\"displayName\":\"Postman Customer\",\"email\":\"postman-{{$guid}}@example.test\",\"password\":\"correct-horse-battery-staple\"}"}}, "event": [{"listen": "test", "script": {"exec": ["const body = pm.response.json();", "pm.collectionVariables.set('token', body.accessToken);", "pm.collectionVariables.set('walletId', body.walletId);", "pm.collectionVariables.set('customerId', body.customerId);"]}}]},
+    {"name": "Create destination wallet", "request": {"method": "POST", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}], "url": "{{baseUrl}}/api/wallets"}, "event": [{"listen": "test", "script": {"exec": ["pm.collectionVariables.set('destinationWalletId', pm.response.json().id);"]}}]},
+    {"name": "Deposit 10000 paise", "request": {"method": "POST", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}, {"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "postman-deposit-{{$guid}}"}], "url": "{{baseUrl}}/api/wallets/{{walletId}}/deposits", "body": {"mode": "raw", "raw": "{\"amountPaise\":10000,\"providerReference\":\"postman-deposit-{{$guid}}\"}"}}},
+    {"name": "Transfer 2500 paise", "request": {"method": "POST", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}, {"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "postman-transfer-{{$guid}}"}], "url": "{{baseUrl}}/api/wallets/transfers", "body": {"mode": "raw", "raw": "{\"fromWalletId\":\"{{walletId}}\",\"toWalletId\":\"{{destinationWalletId}}\",\"amountPaise\":2500}"}}},
+    {"name": "Get wallet balance", "request": {"method": "GET", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}], "url": "{{baseUrl}}/api/wallets/{{walletId}}"}},
+    {"name": "Create invoice", "request": {"method": "POST", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}, {"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "postman-invoice-{{$guid}}"}], "url": "{{baseUrl}}/api/customers/{{customerId}}/invoices", "body": {"mode": "raw", "raw": "{\"amountPaise\":5000,\"description\":\"Demo invoice\",\"dueDate\":\"2030-12-31\"}"}}, "event": [{"listen": "test", "script": {"exec": ["pm.collectionVariables.set('invoiceId', pm.response.json().id);"]}}]},
+    {"name": "Initiate simulated success payment", "request": {"method": "POST", "header": [{"key": "Authorization", "value": "Bearer {{token}}"}, {"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "postman-payment-{{$guid}}"}], "url": "{{baseUrl}}/api/invoices/{{invoiceId}}/payments", "body": {"mode": "raw", "raw": "{\"outcome\":\"SUCCESS\"}"}}, "event": [{"listen": "test", "script": {"exec": ["pm.collectionVariables.set('paymentId', pm.response.json().id);"]}}]},
+    {"name": "Health check", "request": {"method": "GET", "url": "{{baseUrl}}/actuator/health"}}
+  ]
+}

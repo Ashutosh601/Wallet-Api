@@ -1,0 +1,16 @@
+{
+  "environment": "Local Java 21 application and isolated PostgreSQL 17 test database on one development machine",
+  "runCount": 1,
+  "requests": 40,
+  "workers": 32,
+  "successes": 40,
+  "failures": 0,
+  "elapsedSeconds": 1.956,
+  "throughputRequestsPerSecond": 20.45,
+  "latencyMsP50": 1352.13,
+  "latencyMsP95": 1570.12,
+  "totalBalancePaise": 40,
+  "expectedTotalPaise": 40,
+  "financialInvariant": true,
+  "notes": "Single local smoke-load sample, not a production capacity benchmark. Each concurrent request transferred 1 paise; the source was funded with 40 paise before the run."
+}

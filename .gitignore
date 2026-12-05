@@ -8,3 +8,4 @@
 .env.*
 *.env
 application-local.properties
+!.env.example

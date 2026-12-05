@@ -51,7 +51,7 @@ $refund = Invoke-RestMethod -Method Post "http://localhost:8080/api/payments/$($
   -Body '{"amountPaise":1000,"outcome":"SUCCESS"}'
 ```
 
-The mock provider only persists simulated `SUCCESS`, `FAILURE`, and `TIMEOUT` outcomes in PostgreSQL; it never calls a real gateway or moves real money. Payment/refund state, wallet projection, ledger entries, and webhook event state commit or roll back together.
+The mock provider only persists simulated `SUCCESS`, `FAILURE`, and `TIMEOUT` outcomes in PostgreSQL; it never calls a real gateway or moves real money. Provider acceptance commits independently from local payment rows to model an external side effect. If local persistence fails, retrying with the same idempotency key reuses the deterministic provider reference and recovers exactly once; an integration test injects and verifies this failure.
 
 ## Signed payment webhooks
 
@@ -71,9 +71,23 @@ Invoke-RestMethod -Method Get "http://localhost:8080/api/reconciliations/$($repo
 
 The scheduled pending-payment sweep uses a PostgreSQL lease so only one instance normally runs at a time. The lease expires after 90 seconds, so deployments must keep a reconciliation batch shorter than that or extend the lease policy.
 
-Billing and authentication transactions append events to `outbox_events` in the same transaction. The relay claims work with `FOR UPDATE SKIP LOCKED`, publishes outside the claim transaction, and retries failures. Delivery is at least once: consumers must deduplicate by event UUID. The default local publisher records deliveries durably in PostgreSQL. Set `WALLET_KAFKA_ENABLED=true`, `WALLET_KAFKA_BOOTSTRAP_SERVERS`, and optionally `WALLET_KAFKA_TOPIC` to publish the same event payload to Kafka. Kafka and Redis are optional; neither is required for the default local mode.
+Billing, authentication and payment-webhook transactions append events to `outbox_events` in the same transaction. The relay claims work with `FOR UPDATE SKIP LOCKED`, publishes outside the claim transaction, retries with capped exponential backoff, and opens a process-local circuit after repeated transport failures. Delivery is at least once: the Kafka audit consumer stores `(consumer,event UUID,payload hash)` receipts in PostgreSQL, rejecting event-ID reuse with a different payload. The default local publisher records deliveries durably in PostgreSQL. Set `WALLET_KAFKA_ENABLED=true`, `WALLET_KAFKA_BOOTSTRAP_SERVERS`, and optionally `WALLET_KAFKA_TOPIC` to publish the same event payload to Kafka. The producer uses a bounded `CompletableFuture` acknowledgement; the HTTP request does not wait for event delivery.
 
-Login throttling defaults to an in-process fixed window (10 requests per remote address per 60 seconds), which is suitable only for a single instance. For shared throttling set `WALLET_RATE_LIMIT_REDIS_ENABLED=true` and `WALLET_REDIS_URL`; this uses Redis atomic increment and expiry. Redis/Kafka integration is opt-in and was not tested without those services.
+Login throttling defaults to an in-process fixed window (10 requests per remote address per 60 seconds), which is suitable only for a single instance. For shared throttling set `WALLET_RATE_LIMIT_REDIS_ENABLED=true` and `WALLET_REDIS_URL`; this uses Redis atomic increment and expiry. Reconciliation reports are immutable snapshots and can be cached for five minutes with `WALLET_CACHE_REDIS_ENABLED=true`; mutable wallet balances are never cached. Redis cache reads fail open to PostgreSQL. `/actuator/health` is public; metrics, Prometheus exposition, and detailed health require an `ADMIN` JWT. Financial counters are incremented after transaction commit. Logs use Spring Boot JSON Logstash format and include the validated `X-Correlation-ID` MDC value.
+
+## Docker Compose
+
+Docker Engine and Compose are required. Copy `.env.example` to `.env`, replace every placeholder with local-only values, then run:
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env with unique local passwords and two independently generated random signing secrets.
+docker compose up --build
+```
+
+Compose starts PostgreSQL, Redis, single-node Kafka in KRaft mode, and the API. Flyway creates the schema. Use `docker compose down` to stop services; the named volumes retain local data. To remove that data explicitly, `docker compose down -v` deletes only this Compose project's volumes.
+
+Swagger UI is at `http://localhost:8080/swagger-ui/index.html`; OpenAPI JSON is at `/v3/api-docs`. Import [`postman/Wallet-API.postman_collection.json`](postman/Wallet-API.postman_collection.json) into Postman for a guided API flow. Architecture and ER diagrams are in [`docs/architecture.md`](docs/architecture.md) and [`docs/data-model.md`](docs/data-model.md).
 
 ## Tests
 
@@ -85,12 +99,22 @@ The PostgreSQL integration suite runs with Testcontainers when Docker is availab
 
 Test setup truncates tables in that configured database; never point it at application or production data. Tests cover wallet regressions, concurrent transfers/idempotency, ledger constraints and rollback, discrepancy detection, invoice/payment/refund lifecycle, JWT authentication and ownership, signed webhook replay/tampering, durable provider state, outbox retry, and database lease contention.
 
+Final local verification ran 51 test executions: 48 passed, 0 failed, 0 errored, and 3 Docker-dependent Redis/Kafka Testcontainers cases skipped. The Testcontainers PostgreSQL branch was not used; tests ran on an isolated PostgreSQL 17.9 cluster. Redis/Kafka transport, Compose startup, image build, and remote CI still need a Docker-enabled environment.
+
+`mvnw verify` also creates `target/site/jacoco/index.html`. The final local run reported 81% instruction and 58% branch coverage; raw line coverage was 686/809 (84.8%), and method coverage was 280/346 (80.9%). Set a dedicated test URL before running. [`scripts/repeat-concurrency.ps1`](scripts/repeat-concurrency.ps1) repeats the lock/race integration cases; [`scripts/load-test.py`](scripts/load-test.py) drives concurrent HTTP transfers and reports latency, throughput, and total-balance invariance. Run these only against a local/demo instance and disposable database. GitHub Actions runs the PostgreSQL-backed suite on Java 21 and builds the container image.
+
+One local smoke-load run used 40 concurrent transfers with 32 workers against the final Java 21 app and isolated PostgreSQL 17: 40/40 succeeded, 20.45 requests/second, p50 1,352.13 ms, p95 1,570.12 ms, and wallet total remained 40 paise. This is a single same-machine sample, not a capacity target; raw summary: [`docs/load-test-sample.json`](docs/load-test-sample.json).
+
 ## Design trade-offs and limitations
 
 - PostgreSQL transactions and ordered row locks coordinate financial updates across instances; integer arithmetic uses checked overflow behavior and database constraints.
+- Wallet account rows also carry a JPA `@Version` field. A deterministic test demonstrates one optimistic concurrent update failing on stale version while pessimistic service deposits both succeed.
 - BCrypt protects stored passwords. JWT signing uses an application-wide symmetric secret; rotation/revocation, refresh tokens, MFA, account recovery, and asymmetric key management are out of scope.
 - The local rate limiter is per-process; use Redis for multi-instance login throttling. Redis unavailability currently fails login requests when Redis mode is enabled.
+- Reconciliation snapshots are safe to cache because they are immutable. The Redis cache is optional and was not exercised without Redis infrastructure.
 - The outbox provides durable at-least-once delivery, not exactly-once external effects. Downstream consumers must deduplicate. The local publisher is a development sink, and Kafka durability depends on broker/topic configuration.
 - Reconciliation uses a database lease without a fencing token; a task running longer than its lease could overlap a later worker. Lease renewal and batch partitioning are follow-up hardening.
+- The outbox circuit breaker is process-local while retry state is durable in PostgreSQL. There is no distributed breaker state or dead-letter UI yet.
+- The simulator commits provider-operation state in an independent PostgreSQL transaction, which consumes a second pooled connection while the billing transaction holds its connection. The pool defaults to 20 (`WALLET_DB_POOL_SIZE`); size it for peak concurrent payment attempts.
 - Webhook replay protection relies on the signed timestamp window plus durable provider event IDs. Secret rotation/versioned signatures and key IDs are not implemented.
 - This remains a portfolio demo, not a regulated payment system: no real gateway, currency conversion, PCI data, tax-compliant invoicing, or operational key management is included.

@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: wallet
+      POSTGRES_USER: wallet_app
+      POSTGRES_PASSWORD: ${WALLET_DATABASE_PASSWORD:?Set WALLET_DATABASE_PASSWORD in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - wallet-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallet_app -d wallet"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - wallet-redis:/data
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+  wallet-api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      kafka:
+        condition: service_started
+    environment:
+      WALLET_DATABASE_URL: jdbc:postgresql://postgres:5432/wallet
+      WALLET_DATABASE_USERNAME: wallet_app
+      WALLET_DATABASE_PASSWORD: ${WALLET_DATABASE_PASSWORD:?Set WALLET_DATABASE_PASSWORD in .env}
+      WALLET_JWT_SECRET: ${WALLET_JWT_SECRET:?Set WALLET_JWT_SECRET in .env}
+      WALLET_WEBHOOK_SECRET: ${WALLET_WEBHOOK_SECRET:?Set WALLET_WEBHOOK_SECRET in .env}
+      WALLET_REDIS_URL: redis://redis:6379
+      WALLET_RATE_LIMIT_REDIS_ENABLED: "true"
+      WALLET_CACHE_REDIS_ENABLED: "true"
+      WALLET_REDIS_HEALTH_ENABLED: "true"
+      WALLET_KAFKA_ENABLED: "true"
+      WALLET_KAFKA_HEALTH_ENABLED: "true"
+      WALLET_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      WALLET_SECURITY_ADMIN_EMAIL: ${WALLET_SECURITY_ADMIN_EMAIL:?Set WALLET_SECURITY_ADMIN_EMAIL in .env}
+      WALLET_SECURITY_ADMIN_PASSWORD: ${WALLET_SECURITY_ADMIN_PASSWORD:?Set WALLET_SECURITY_ADMIN_PASSWORD in .env}
+    ports:
+      - "${WALLET_PORT:-8080}:8080"
+volumes:
+  wallet-postgres:
+  wallet-redis:
