@@ -1,0 +1,40 @@
+package com.example.wallet;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice
+public class ApiExceptionHandler {
+    @ExceptionHandler(WalletService.WalletNotFoundException.class)
+    ResponseEntity<ErrorResponse> walletNotFound(WalletService.WalletNotFoundException exception) {
+        return response(HttpStatus.NOT_FOUND, exception.getMessage());
+    }
+
+    @ExceptionHandler({WalletService.InvalidAmountException.class, WalletService.SelfTransferException.class,
+            MethodArgumentNotValidException.class, org.springframework.http.converter.HttpMessageNotReadableException.class})
+    ResponseEntity<ErrorResponse> badRequest(Exception exception) {
+        String message = exception instanceof WalletService.InvalidAmountException
+                || exception instanceof WalletService.SelfTransferException
+                ? exception.getMessage() : "Request contains invalid or missing fields";
+        return response(HttpStatus.BAD_REQUEST, message);
+    }
+
+    @ExceptionHandler(WalletService.InsufficientBalanceException.class)
+    ResponseEntity<ErrorResponse> insufficientBalance(WalletService.InsufficientBalanceException exception) {
+        return response(HttpStatus.CONFLICT, exception.getMessage());
+    }
+
+    @ExceptionHandler(ArithmeticException.class)
+    ResponseEntity<ErrorResponse> overflow(ArithmeticException exception) {
+        return response(HttpStatus.CONFLICT, "Wallet balance would exceed the maximum supported amount");
+    }
+
+    private ResponseEntity<ErrorResponse> response(HttpStatus status, String message) {
+        return ResponseEntity.status(status).body(new ErrorResponse(status.value(), message));
+    }
+
+    public record ErrorResponse(int status, String message) { }
+}
