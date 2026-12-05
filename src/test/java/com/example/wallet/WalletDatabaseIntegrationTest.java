@@ -10,10 +10,10 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.context.ApplicationContext;
+import org.springframework.data.domain.Page;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockReset;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
@@ -25,11 +25,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.time.LocalDate;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -58,8 +56,8 @@ class WalletDatabaseIntegrationTest {
     @Autowired
     private MockMvc mockMvc;
 
-    @MockitoSpyBean(reset = MockReset.AFTER)
-    private WalletTransactionRepository transactionRepositorySpy;
+    @Autowired private ApplicationContext applicationContext;
+    @Autowired private TransactionHistoryController historyController;
 
     @DynamicPropertySource
     static void registerDatabaseProperties(DynamicPropertyRegistry registry) {
@@ -83,8 +81,10 @@ class WalletDatabaseIntegrationTest {
 
     @BeforeEach
     void clearDatabase() {
-        walletTransactionRepository.deleteAllInBatch();
-        walletAccountRepository.deleteAllInBatch();
+        jdbcTemplate.execute("TRUNCATE reconciliation_batches, ledger_entries, ledger_transactions, " +
+                "idempotency_records, wallet_transactions, wallet_accounts CASCADE");
+        jdbcTemplate.update("INSERT INTO ledger_accounts(id, wallet_id, account_type) VALUES (?, NULL, 'EXTERNAL_CLEARING') " +
+                        "ON CONFLICT (id) DO NOTHING", LedgerWriter.CLEARING_ACCOUNT);
     }
 
     @Test
@@ -136,24 +136,19 @@ class WalletDatabaseIntegrationTest {
     }
 
     @Test
-    void ledgerFailureRollsBackBothBalanceUpdates() {
-        Wallet source = walletService.createWallet();
-        Wallet destination = walletService.createWallet();
-        walletService.deposit(source.id(), 500);
+    void databaseConstraintFailureRollsBackBalanceAndAllFinancialRows() {
+        Wallet wallet = walletService.createWallet();
+        walletService.deposit(wallet.id(), 50, "unique-reference", null);
         long transactionCount = walletTransactionRepository.count();
-        doThrow(new DataIntegrityViolationException("simulated ledger insert failure"))
-                .when(transactionRepositorySpy).save(any(WalletTransaction.class));
-
-        try {
-            assertThrows(DataIntegrityViolationException.class,
-                    () -> walletService.transfer(source.id(), destination.id(), 200));
-        } finally {
-            reset(transactionRepositorySpy);
-        }
-
-        assertEquals(500, walletService.getWallet(source.id()).balancePaise());
-        assertEquals(0, walletService.getWallet(destination.id()).balancePaise());
+        long ledgerCount = jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries", Long.class);
+        assertThrows(DataIntegrityViolationException.class,
+                () -> walletService.deposit(wallet.id(), 20, "unique-reference", "failed-idempotency"));
+        assertEquals(50, walletService.getWallet(wallet.id()).balancePaise());
         assertEquals(transactionCount, walletTransactionRepository.count());
+        assertEquals(ledgerCount, jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries", Long.class));
+        assertEquals(0, jdbcTemplate.queryForObject("SELECT count(*) FROM idempotency_records WHERE idempotency_key='failed-idempotency'", Integer.class));
+        walletService.deposit(wallet.id(), 20, "retry-reference", "failed-idempotency");
+        assertEquals(70, walletService.getWallet(wallet.id()).balancePaise());
     }
 
     @Test
@@ -277,6 +272,86 @@ class WalletDatabaseIntegrationTest {
                 .andExpect(status().isBadRequest());
     }
 
+    @Test
+    void idempotencyReplaysTheSameDepositAndRejectsKeyReuseWithDifferentPayload() {
+        Wallet wallet = walletService.createWallet();
+        Wallet first = walletService.deposit(wallet.id(), 75, "provider-1", "deposit-key-1");
+        Wallet replay = walletService.deposit(wallet.id(), 75, "provider-1", "deposit-key-1");
+        assertEquals(first, replay);
+        assertEquals(75, walletService.getWallet(wallet.id()).balancePaise());
+        assertEquals(1, jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions", Integer.class));
+        assertThrows(IdempotencyStore.IdempotencyConflictException.class,
+                () -> walletService.deposit(wallet.id(), 76, "provider-1", "deposit-key-1"));
+        assertEquals(75, walletService.getWallet(wallet.id()).balancePaise());
+    }
+
+    @Test
+    void concurrentSameIdempotencyKeyCreatesOneWalletAndReplaysItsResponse() throws Exception {
+        int count = 12;
+        CountDownLatch ready = new CountDownLatch(count), start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(count);
+        try {
+            List<Future<Wallet>> requests = new ArrayList<>();
+            for (int i=0;i<count;i++) requests.add(executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("start timeout");
+                return walletService.createWallet("concurrent-create-key");
+            }));
+            assertTrue(ready.await(10, TimeUnit.SECONDS)); start.countDown();
+            List<Wallet> responses = requests.stream().map(f -> getWalletWithin(f)).toList();
+            assertTrue(responses.stream().allMatch(responses.get(0)::equals));
+            assertEquals(1, jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_accounts", Integer.class));
+            assertEquals(1, jdbcTemplate.queryForObject("SELECT count(*) FROM idempotency_records", Integer.class));
+        } finally { start.countDown(); executor.shutdownNow(); }
+    }
+
+    @Test
+    void everyFinancialTransactionHasExactlyOneBalancedDebitAndCredit() {
+        Wallet from = walletService.createWallet(), to = walletService.createWallet();
+        walletService.deposit(from.id(), 900, "deposit-ref", null);
+        walletService.transfer(from.id(), to.id(), 250, "transfer-ref", null);
+        assertEquals(2, jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions", Integer.class));
+        assertEquals(4, jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries", Integer.class));
+        assertEquals(0, jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM (SELECT ledger_transaction_id FROM ledger_entries GROUP BY ledger_transaction_id
+                HAVING count(*)<>2 OR count(*) FILTER(WHERE entry_type='DEBIT')<>1
+                   OR count(*) FILTER(WHERE entry_type='CREDIT')<>1
+                   OR sum(amount_paise) FILTER(WHERE entry_type='DEBIT') <> sum(amount_paise) FILTER(WHERE entry_type='CREDIT')) bad
+                """, Integer.class));
+        assertEquals(650, walletService.getWallet(from.id()).balancePaise());
+        assertEquals(250, walletService.getWallet(to.id()).balancePaise());
+        assertEquals(900, walletService.getWallet(from.id()).balancePaise()+walletService.getWallet(to.id()).balancePaise());
+    }
+
+    @Test
+    void reconciliationReportsMatchesAndDetectsControlledBalanceDiscrepancy() {
+        Wallet wallet = walletService.createWallet();
+        walletService.deposit(wallet.id(), 123, "settlement-123", null);
+        ReconciliationService reconciler = applicationContext.getBean(ReconciliationService.class);
+        LocalDate today = LocalDate.now(java.time.ZoneOffset.UTC);
+        ReconciliationService.Report matched = reconciler.reconcile(new ReconciliationService.Request("demo", today,
+                List.of(new ReconciliationService.StatementEntry("settlement-123", "DEPOSIT", 123))));
+        assertEquals("MATCHED", matched.status());
+        assertEquals(1, matched.matchedItems());
+        jdbcTemplate.update("UPDATE wallet_accounts SET balance_paise=balance_paise+1 WHERE id=?", java.util.UUID.fromString(wallet.id()));
+        ReconciliationService.Report discrepancy = reconciler.reconcile(new ReconciliationService.Request("demo", today, List.of()));
+        assertEquals("DISCREPANCIES", discrepancy.status());
+        assertTrue(discrepancy.discrepancyCount() >= 1);
+        assertTrue(reconciler.discrepancies(discrepancy.id(),0,20).stream()
+                .anyMatch(d -> d.type().equals("BALANCE_LEDGER_MISMATCH")));
+    }
+
+    @Test
+    void historyIsPaginatedAndContainsProviderReferences() {
+        Wallet wallet = walletService.createWallet();
+        walletService.deposit(wallet.id(), 10, "hist-1", null);
+        walletService.deposit(wallet.id(), 20, "hist-2", null);
+        var firstPage = transactionsPage(wallet.id());
+        assertEquals(2, firstPage.getTotalElements());
+        assertEquals(1, firstPage.getSize());
+        assertNotNull(firstPage.getContent().get(0).providerReference());
+    }
+
     private void runOpposingTransfers(CountDownLatch ready, CountDownLatch start,
                                       String sourceId, String destinationId, int count) {
         ready.countDown();
@@ -307,6 +382,15 @@ class WalletDatabaseIntegrationTest {
         } catch (Exception exception) {
             throw new AssertionError("Could not read wallet id from API response", exception);
         }
+    }
+
+    private Wallet getWalletWithin(Future<Wallet> future) {
+        try { return future.get(30, TimeUnit.SECONDS); }
+        catch (Exception exception) { throw new AssertionError("Idempotent request did not finish", exception); }
+    }
+
+    private Page<TransactionHistoryController.HistoryItem> transactionsPage(String id) {
+        return historyController.history(java.util.UUID.fromString(id), 0, 1);
     }
 
     private static PostgreSQLContainer startContainerWhenNoExternalDatabaseIsConfigured() {

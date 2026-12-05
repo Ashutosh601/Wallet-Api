@@ -17,8 +17,8 @@ public class WalletController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public Wallet createWallet() {
-        return walletService.createWallet();
+    public Wallet createWallet(@RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        return walletService.createWallet(key);
     }
 
     @GetMapping("/{id}")
@@ -27,16 +27,21 @@ public class WalletController {
     }
 
     @PostMapping("/{id}/deposits")
-    public Wallet deposit(@PathVariable String id, @Valid @RequestBody AmountRequest request) {
-        return walletService.deposit(id, request.amountPaise());
+    public Wallet deposit(@PathVariable String id, @Valid @RequestBody AmountRequest request,
+                          @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        return walletService.deposit(id, request.amountPaise(), request.providerReference(), key);
     }
 
     @PostMapping("/transfers")
-    public WalletService.TransferResult transfer(@Valid @RequestBody TransferRequest request) {
-        return walletService.transfer(request.fromWalletId(), request.toWalletId(), request.amountPaise());
+    public WalletService.TransferResult transfer(@Valid @RequestBody TransferRequest request,
+                          @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        return walletService.transfer(request.fromWalletId(), request.toWalletId(), request.amountPaise(),
+                request.providerReference(), key);
     }
 
-    public record AmountRequest(@Positive long amountPaise) { }
+    public record AmountRequest(@Positive long amountPaise,
+                                @jakarta.validation.constraints.Size(max = 255) String providerReference) { }
     public record TransferRequest(@NotBlank String fromWalletId, @NotBlank String toWalletId,
-                                  @Positive long amountPaise) { }
+                                  @Positive long amountPaise,
+                                  @jakarta.validation.constraints.Size(max = 255) String providerReference) { }
 }

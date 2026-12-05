@@ -11,6 +11,7 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 
 import java.util.UUID;
+import java.time.Instant;
 
 @Entity
 @Table(name = "wallet_transactions")
@@ -34,24 +35,41 @@ public class WalletTransaction {
     @Column(name = "amount_paise", nullable = false)
     private long amountPaise;
 
+    @Column(name = "provider_reference", length = 255)
+    private String providerReference;
+
+    @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
+    private Instant createdAt;
+
     protected WalletTransaction() {
     }
 
     private WalletTransaction(WalletTransactionType type, WalletAccount sourceWallet,
-                              WalletAccount destinationWallet, long amountPaise) {
+                              WalletAccount destinationWallet, long amountPaise, String providerReference) {
         this.id = UUID.randomUUID();
         this.type = type;
         this.sourceWallet = sourceWallet;
         this.destinationWallet = destinationWallet;
         this.amountPaise = amountPaise;
+        this.providerReference = providerReference;
     }
 
     public static WalletTransaction deposit(WalletAccount destination, long amountPaise) {
-        return new WalletTransaction(WalletTransactionType.DEPOSIT, null, destination, amountPaise);
+        return deposit(destination, amountPaise, null);
+    }
+
+    public static WalletTransaction deposit(WalletAccount destination, long amountPaise, String providerReference) {
+        return new WalletTransaction(WalletTransactionType.DEPOSIT, null, destination, amountPaise, providerReference);
     }
 
     public static WalletTransaction transfer(WalletAccount source, WalletAccount destination, long amountPaise) {
-        return new WalletTransaction(WalletTransactionType.TRANSFER, source, destination, amountPaise);
+        return transfer(source, destination, amountPaise, null);
+    }
+
+    public static WalletTransaction transfer(WalletAccount source, WalletAccount destination, long amountPaise,
+                                             String providerReference) {
+        return new WalletTransaction(WalletTransactionType.TRANSFER, source, destination, amountPaise,
+                providerReference);
     }
 
     public UUID getId() {
@@ -65,4 +83,14 @@ public class WalletTransaction {
     public long getAmountPaise() {
         return amountPaise;
     }
+
+    public String getProviderReference() {
+        return providerReference;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+    public UUID getSourceWalletId() { return sourceWallet == null ? null : sourceWallet.getId(); }
+    public UUID getDestinationWalletId() { return destinationWallet.getId(); }
 }

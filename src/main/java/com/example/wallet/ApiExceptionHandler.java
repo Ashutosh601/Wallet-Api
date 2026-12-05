@@ -27,6 +27,21 @@ public class ApiExceptionHandler {
         return response(HttpStatus.CONFLICT, exception.getMessage());
     }
 
+    @ExceptionHandler(IdempotencyStore.IdempotencyConflictException.class)
+    ResponseEntity<ErrorResponse> idempotencyConflict(IdempotencyStore.IdempotencyConflictException exception) {
+        return response(HttpStatus.CONFLICT, exception.getMessage());
+    }
+
+    @ExceptionHandler(IdempotencyStore.InvalidIdempotencyKeyException.class)
+    ResponseEntity<ErrorResponse> invalidIdempotencyKey(IdempotencyStore.InvalidIdempotencyKeyException exception) {
+        return response(HttpStatus.BAD_REQUEST, exception.getMessage());
+    }
+
+    @ExceptionHandler(ReconciliationService.ReconciliationNotFoundException.class)
+    ResponseEntity<ErrorResponse> reconciliationNotFound(ReconciliationService.ReconciliationNotFoundException exception) {
+        return response(HttpStatus.NOT_FOUND, exception.getMessage());
+    }
+
     @ExceptionHandler(ArithmeticException.class)
     ResponseEntity<ErrorResponse> overflow(ArithmeticException exception) {
         return response(HttpStatus.CONFLICT, "Wallet balance would exceed the maximum supported amount");

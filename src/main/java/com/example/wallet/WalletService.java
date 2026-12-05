@@ -9,17 +9,29 @@ import java.util.UUID;
 public class WalletService {
     private final WalletAccountRepository walletAccountRepository;
     private final WalletTransactionRepository walletTransactionRepository;
+    private final LedgerWriter ledgerWriter;
+    private final IdempotencyStore idempotencyStore;
 
     public WalletService(WalletAccountRepository walletAccountRepository,
-                         WalletTransactionRepository walletTransactionRepository) {
+                         WalletTransactionRepository walletTransactionRepository,
+                         LedgerWriter ledgerWriter, IdempotencyStore idempotencyStore) {
         this.walletAccountRepository = walletAccountRepository;
         this.walletTransactionRepository = walletTransactionRepository;
+        this.ledgerWriter = ledgerWriter;
+        this.idempotencyStore = idempotencyStore;
     }
 
     @Transactional
     public Wallet createWallet() {
-        WalletAccount account = walletAccountRepository.save(new WalletAccount(UUID.randomUUID()));
+        WalletAccount account = walletAccountRepository.saveAndFlush(new WalletAccount(UUID.randomUUID()));
+        ledgerWriter.createWalletAccount(account.getId());
         return toWallet(account);
+    }
+
+    @Transactional
+    public Wallet createWallet(String idempotencyKey) {
+        return idempotencyStore.execute(idempotencyKey, "CREATE_WALLET", "create-wallet", Wallet.class, 201,
+                this::createWallet);
     }
 
     @Transactional(readOnly = true)
@@ -30,17 +42,42 @@ public class WalletService {
 
     @Transactional
     public Wallet deposit(String id, long amountPaise) {
+        return depositInternal(id, amountPaise, null);
+    }
+
+    @Transactional
+    public Wallet deposit(String id, long amountPaise, String providerReference, String idempotencyKey) {
+        DepositRequest request = new DepositRequest(id, amountPaise, providerReference);
+        return idempotencyStore.execute(idempotencyKey, "DEPOSIT", request, Wallet.class, 200,
+                () -> depositInternal(id, amountPaise, providerReference));
+    }
+
+    private Wallet depositInternal(String id, long amountPaise, String providerReference) {
         requirePositiveAmount(amountPaise);
         WalletAccount account = lockWallet(parseId(id));
         long updatedBalance = Math.addExact(account.getBalancePaise(), amountPaise);
         account.setBalancePaise(updatedBalance);
         walletAccountRepository.save(account);
-        walletTransactionRepository.save(WalletTransaction.deposit(account, amountPaise));
+        WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
+                WalletTransaction.deposit(account, amountPaise, providerReference));
+        ledgerWriter.record(transaction, LedgerWriter.CLEARING_ACCOUNT, account.getId());
         return toWallet(account);
     }
 
     @Transactional
     public TransferResult transfer(String fromId, String toId, long amountPaise) {
+        return transferInternal(fromId, toId, amountPaise, null);
+    }
+
+    @Transactional
+    public TransferResult transfer(String fromId, String toId, long amountPaise, String providerReference,
+                                   String idempotencyKey) {
+        TransferRequest request = new TransferRequest(fromId, toId, amountPaise, providerReference);
+        return idempotencyStore.execute(idempotencyKey, "TRANSFER", request, TransferResult.class, 200,
+                () -> transferInternal(fromId, toId, amountPaise, providerReference));
+    }
+
+    private TransferResult transferInternal(String fromId, String toId, long amountPaise, String providerReference) {
         requirePositiveAmount(amountPaise);
         UUID sourceId = parseId(fromId);
         UUID destinationId = parseId(toId);
@@ -68,7 +105,9 @@ public class WalletService {
         destination.setBalancePaise(destinationBalance);
         walletAccountRepository.save(source);
         walletAccountRepository.save(destination);
-        walletTransactionRepository.save(WalletTransaction.transfer(source, destination, amountPaise));
+        WalletTransaction transaction = walletTransactionRepository.saveAndFlush(
+                WalletTransaction.transfer(source, destination, amountPaise, providerReference));
+        ledgerWriter.record(transaction, source.getId(), destination.getId());
 
         return new TransferResult(toWallet(source), toWallet(destination));
     }
@@ -101,6 +140,8 @@ public class WalletService {
     }
 
     public record TransferResult(Wallet from, Wallet to) { }
+    private record DepositRequest(String walletId, long amountPaise, String providerReference) { }
+    private record TransferRequest(String fromWalletId, String toWalletId, long amountPaise, String providerReference) { }
 
     public static class WalletNotFoundException extends RuntimeException {
         public WalletNotFoundException(String id) { super("Wallet not found: " + id); }
