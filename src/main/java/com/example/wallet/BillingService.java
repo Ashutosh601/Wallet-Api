@@ -19,10 +19,11 @@ public class BillingService {
     private final IdempotencyStore idempotency;
     private final MockPaymentProvider provider;
     private final PaymentWebhookService webhooks;
+    private final OutboxService outbox;
 
     public BillingService(JdbcTemplate jdbc, WalletAccountRepository wallets, IdempotencyStore idempotency,
-                          MockPaymentProvider provider, PaymentWebhookService webhooks) {
-        this.jdbc=jdbc; this.wallets=wallets; this.idempotency=idempotency; this.provider=provider; this.webhooks=webhooks;
+                          MockPaymentProvider provider, PaymentWebhookService webhooks,OutboxService outbox) {
+        this.jdbc=jdbc; this.wallets=wallets; this.idempotency=idempotency; this.provider=provider; this.webhooks=webhooks;this.outbox=outbox;
     }
 
     @Transactional
@@ -52,6 +53,7 @@ public class BillingService {
         UUID id=UUID.randomUUID();
         jdbc.update("INSERT INTO invoices(id,customer_id,amount_paise,description,due_date,status) VALUES (?,?,?,?,?,'ISSUED')",
                 id,customerId,request.amountPaise(),request.description().trim(),request.dueDate());
+        outbox.record(id,"INVOICE_ISSUED",new InvoiceDraft(customerId,request.amountPaise(),request.description(),request.dueDate()));
         return invoice(id);
     }
 
@@ -105,6 +107,7 @@ public class BillingService {
         UUID id=UUID.randomUUID(); String reference=provider.startPayment(id,outcome);
         jdbc.update("INSERT INTO payment_attempts(id,invoice_id,provider_reference,amount_paise,status,requested_mock_outcome) VALUES (?,?,?,?,'PENDING',?)",
                 id,invoiceId,reference,invoice.amountPaise(),outcome.name());
+        outbox.record(id,"PAYMENT_INITIATED",java.util.Map.of("paymentId",id,"invoiceId",invoiceId,"providerReference",reference,"outcome",outcome));
         if(outcome!=MockPaymentProvider.Outcome.TIMEOUT) {
             PaymentWebhookService.EventType type=outcome==MockPaymentProvider.Outcome.SUCCESS
                     ?PaymentWebhookService.EventType.PAYMENT_SUCCEEDED:PaymentWebhookService.EventType.PAYMENT_FAILED;
@@ -136,6 +139,7 @@ public class BillingService {
         UUID id=UUID.randomUUID(); String reference=provider.startRefund(id,request.outcome());
         jdbc.update("INSERT INTO payment_refunds(id,payment_attempt_id,provider_reference,amount_paise,status) VALUES (?,?,?,?,'PENDING')",
                 id,paymentId,reference,request.amountPaise());
+        outbox.record(id,"REFUND_REQUESTED",java.util.Map.of("refundId",id,"paymentId",paymentId,"amountPaise",request.amountPaise(),"outcome",request.outcome()));
         if(request.outcome()!=MockPaymentProvider.Outcome.TIMEOUT) {
             var type=request.outcome()==MockPaymentProvider.Outcome.SUCCESS
                     ?PaymentWebhookService.EventType.REFUND_SUCCEEDED:PaymentWebhookService.EventType.REFUND_FAILED;

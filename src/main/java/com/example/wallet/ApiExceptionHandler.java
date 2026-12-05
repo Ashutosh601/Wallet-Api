@@ -59,6 +59,28 @@ public class ApiExceptionHandler {
         return response(HttpStatus.BAD_REQUEST, exception.getMessage());
     }
 
+    @ExceptionHandler({AuthService.InvalidCredentialsException.class,TokenService.InvalidTokenException.class,
+            WebhookSignatureService.InvalidWebhookSignatureException.class})
+    ResponseEntity<ErrorResponse> unauthorized(RuntimeException exception){
+        return response(HttpStatus.UNAUTHORIZED,exception.getMessage());
+    }
+
+    @ExceptionHandler(AuthService.WeakPasswordException.class)
+    ResponseEntity<ErrorResponse> weakPassword(AuthService.WeakPasswordException exception){
+        return response(HttpStatus.BAD_REQUEST,exception.getMessage());
+    }
+
+    @ExceptionHandler({AuthService.AuthConflictException.class,WalletAccessService.OwnershipDeniedException.class})
+    ResponseEntity<ErrorResponse> accessConflict(RuntimeException exception){
+        HttpStatus status=exception instanceof WalletAccessService.OwnershipDeniedException?HttpStatus.FORBIDDEN:HttpStatus.CONFLICT;
+        return response(status,exception.getMessage());
+    }
+
+    @ExceptionHandler(AuthController.LoginRateLimitedException.class)
+    ResponseEntity<ErrorResponse> rateLimited(AuthController.LoginRateLimitedException exception){
+        return response(HttpStatus.TOO_MANY_REQUESTS,exception.getMessage());
+    }
+
     @ExceptionHandler(ArithmeticException.class)
     ResponseEntity<ErrorResponse> overflow(ArithmeticException exception) {
         return response(HttpStatus.CONFLICT, "Wallet balance would exceed the maximum supported amount");

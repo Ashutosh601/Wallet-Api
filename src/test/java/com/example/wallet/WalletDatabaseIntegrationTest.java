@@ -12,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.domain.Page;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -33,7 +34,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties={"wallet.outbox.initial-delay-ms=3600000","wallet.payment.reconciliation-delay-ms=3600000",
+        "wallet.security.jwt-secret=phase4-test-jwt-secret-0123456789-abcdef-123456",
+        "wallet.security.webhook-secret=phase4-webhook-secret-0123456789-abcdef-098765"})
 @AutoConfigureMockMvc
 class WalletDatabaseIntegrationTest {
     private static final String EXTERNAL_DATABASE_URL = setting("WALLET_TEST_DATABASE_URL", "wallet.test.database.url");
@@ -62,6 +65,15 @@ class WalletDatabaseIntegrationTest {
     @Autowired private PaymentWebhookService paymentWebhookService;
     @Autowired private MockPaymentProvider mockPaymentProvider;
     @Autowired private PaymentReconciliationJob paymentReconciliationJob;
+    @Autowired private AuthService authService;
+    @Autowired private PasswordEncoder passwordEncoder;
+    @Autowired private TokenService tokenService;
+    @Autowired private WebhookSignatureService webhookSignatureService;
+    @Autowired private LoginRateLimiter loginRateLimiter;
+    @Autowired private OutboxRelay outboxRelay;
+    @Autowired private LocalOutboxPublisher localOutboxPublisher;
+    @Autowired private DatabaseLeaseService databaseLeaseService;
+    @Autowired private OutboxService outboxService;
 
     @DynamicPropertySource
     static void registerDatabaseProperties(DynamicPropertyRegistry registry) {
@@ -85,25 +97,29 @@ class WalletDatabaseIntegrationTest {
 
     @BeforeEach
     void clearDatabase() {
-        jdbcTemplate.execute("TRUNCATE reconciliation_batches, ledger_entries, ledger_transactions, " +
-                "idempotency_records, wallet_transactions, wallet_accounts CASCADE");
+        jdbcTemplate.execute("TRUNCATE reconciliation_batches, payment_webhook_events, payment_refunds, payment_attempts, " +
+                "invoices, billing_customers, wallet_owners, app_users, mock_provider_operations, " +
+                "local_event_deliveries, outbox_events, payment_reconciliation_leases, ledger_entries, " +
+                "ledger_transactions, idempotency_records, wallet_transactions, wallet_accounts CASCADE");
         jdbcTemplate.update("INSERT INTO ledger_accounts(id, wallet_id, account_type) VALUES (?, NULL, 'EXTERNAL_CLEARING') " +
                         "ON CONFLICT (id) DO NOTHING", LedgerWriter.CLEARING_ACCOUNT);
     }
 
     @Test
     void createsWalletsDepositsAndReturnsBalancesOverHttp() throws Exception {
-        String firstJson = mockMvc.perform(post("/api/wallets"))
+        AuthService.AuthResponse user=registerUser("wallet-http-"+java.util.UUID.randomUUID()+"@example.test");
+        String firstJson = mockMvc.perform(post("/api/wallets").header("Authorization",bearer(user)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.balancePaise").value(0))
                 .andReturn().getResponse().getContentAsString();
         String firstId = idFrom(firstJson);
 
         mockMvc.perform(post("/api/wallets/{id}/deposits", firstId)
+                        .header("Authorization",bearer(user))
                         .contentType(MediaType.APPLICATION_JSON).content("{\"amountPaise\":250}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.balancePaise").value(250));
-        mockMvc.perform(get("/api/wallets/{id}", firstId))
+        mockMvc.perform(get("/api/wallets/{id}", firstId).header("Authorization",bearer(user)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.balancePaise").value(250));
         assertEquals(1, walletTransactionRepository.countByType(WalletTransactionType.DEPOSIT));
@@ -254,23 +270,24 @@ class WalletDatabaseIntegrationTest {
 
     @Test
     void httpTransferKeepsExistingResponseAndValidationBehavior() throws Exception {
-        String sourceId = idFrom(mockMvc.perform(post("/api/wallets")).andReturn().getResponse().getContentAsString());
-        String destinationId = idFrom(mockMvc.perform(post("/api/wallets")).andReturn().getResponse().getContentAsString());
+        AuthService.AuthResponse user=registerUser("transfer-http-"+java.util.UUID.randomUUID()+"@example.test");
+        String sourceId = idFrom(mockMvc.perform(post("/api/wallets").header("Authorization",bearer(user))).andReturn().getResponse().getContentAsString());
+        String destinationId = idFrom(mockMvc.perform(post("/api/wallets").header("Authorization",bearer(user))).andReturn().getResponse().getContentAsString());
 
-        mockMvc.perform(post("/api/wallets/{id}/deposits", sourceId)
+        mockMvc.perform(post("/api/wallets/{id}/deposits", sourceId).header("Authorization",bearer(user))
                         .contentType(MediaType.APPLICATION_JSON).content("{\"amountPaise\":1000}"))
                 .andExpect(status().isOk());
-        mockMvc.perform(post("/api/wallets/transfers").contentType(MediaType.APPLICATION_JSON)
+        mockMvc.perform(post("/api/wallets/transfers").header("Authorization",bearer(user)).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"fromWalletId\":\"" + sourceId + "\",\"toWalletId\":\""
                                 + destinationId + "\",\"amountPaise\":300}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.from.balancePaise").value(700))
                 .andExpect(jsonPath("$.to.balancePaise").value(300));
-        mockMvc.perform(post("/api/wallets/transfers").contentType(MediaType.APPLICATION_JSON)
+        mockMvc.perform(post("/api/wallets/transfers").header("Authorization",bearer(user)).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"fromWalletId\":\"" + sourceId + "\",\"toWalletId\":\""
                                 + destinationId + "\",\"amountPaise\":701}"))
                 .andExpect(status().isConflict());
-        mockMvc.perform(post("/api/wallets/transfers").contentType(MediaType.APPLICATION_JSON)
+        mockMvc.perform(post("/api/wallets/transfers").header("Authorization",bearer(user)).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"fromWalletId\":\"" + sourceId + "\",\"toWalletId\":\""
                                 + sourceId + "\",\"amountPaise\":1}"))
                 .andExpect(status().isBadRequest());
@@ -449,18 +466,20 @@ class WalletDatabaseIntegrationTest {
 
     @Test
     void billingAndPaymentEndpointsCreateAndSettleInvoiceOverHttp() throws Exception {
-        String walletId=idFrom(mockMvc.perform(post("/api/wallets")).andExpect(status().isCreated())
-                .andReturn().getResponse().getContentAsString());
-        String customerJson=mockMvc.perform(post("/api/customers").contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"displayName\":\"Example Customer\",\"email\":\"phase3@example.test\",\"walletId\":\""+walletId+"\"}"))
+        String registerJson=mockMvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"displayName\":\"Example Customer\",\"email\":\"phase4-example@example.test\",\"password\":\"valid-strong-password-42\"}"))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
-        String customerId=idFrom(customerJson);
+        com.fasterxml.jackson.databind.JsonNode registered=new com.fasterxml.jackson.databind.ObjectMapper().readTree(registerJson);
+        String walletId=registered.get("walletId").asText();
+        String customerId=registered.get("customerId").asText();
+        String authHeader="Bearer "+registered.get("accessToken").asText();
         String invoiceJson=mockMvc.perform(post("/api/customers/{id}/invoices",customerId)
+                        .header("Authorization",authHeader)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"amountPaise\":500,\"description\":\"Demo invoice\",\"dueDate\":\""+java.time.LocalDate.now().plusDays(5)+"\"}"))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
         String invoiceId=idFrom(invoiceJson);
         String paymentJson=mockMvc.perform(post("/api/invoices/{id}/payments",invoiceId)
-                        .header("Idempotency-Key","http-payment-key").contentType(MediaType.APPLICATION_JSON)
+                        .header("Authorization",authHeader).header("Idempotency-Key","http-payment-key").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"outcome\":\"SUCCESS\"}"))
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("SUCCEEDED"))
                 .andReturn().getResponse().getContentAsString();
@@ -468,6 +487,94 @@ class WalletDatabaseIntegrationTest {
         assertEquals(500,walletService.getWallet(walletId).balancePaise());
         assertEquals("PAID",billingService.invoice(java.util.UUID.fromString(invoiceId)).status());
     }
+
+    @Test
+    void jwtPasswordHashingAndOwnershipAreEnforcedOverHttp() throws Exception {
+        AuthService.AuthResponse first=registerUser("security-one-"+java.util.UUID.randomUUID()+"@example.test");
+        AuthService.AuthResponse second=registerUser("security-two-"+java.util.UUID.randomUUID()+"@example.test");
+        assertTrue(passwordEncoder.matches("correct-horse-battery-staple",jdbcTemplate.queryForObject(
+                "SELECT password_hash FROM app_users WHERE id=?",String.class,first.userId())));
+        assertNotEquals("correct-horse-battery-staple",jdbcTemplate.queryForObject(
+                "SELECT password_hash FROM app_users WHERE id=?",String.class,first.userId()));
+        mockMvc.perform(get("/api/wallets/{id}",first.walletId())).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/wallets/{id}",first.walletId()).header("Authorization",bearer(first)))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/wallets/{id}",first.walletId()).header("Authorization",bearer(second)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/customers/{id}/invoices",first.customerId()).header("Authorization",bearer(second))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"amountPaise\":10,\"description\":\"x\",\"dueDate\":\""+LocalDate.now().plusDays(1)+"\"}"))
+                .andExpect(status().isForbidden());
+        String customerBody="{\"displayName\":\"Admin assigned\",\"email\":\"admin-created-"+java.util.UUID.randomUUID()+"@example.test\",\"walletId\":\""+first.walletId()+"\"}";
+        mockMvc.perform(post("/api/customers").header("Authorization",bearer(first)).contentType(MediaType.APPLICATION_JSON).content(customerBody))
+                .andExpect(status().isForbidden());
+        String adminToken="Bearer "+tokenService.issue(new AppPrincipal(java.util.UUID.randomUUID(),"admin@example.test","ADMIN")).value();
+        mockMvc.perform(post("/api/customers").header("Authorization",adminToken).contentType(MediaType.APPLICATION_JSON).content(customerBody))
+                .andExpect(status().isCreated());
+        mockMvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\""+first.email()+"\",\"password\":\"wrong-password\"}"))
+                .andExpect(status().isUnauthorized());
+        assertEquals(first.userId(),tokenService.verify(first.accessToken()).userId());
+    }
+
+    @Test
+    void hmacWebhookRejectsTamperingAndReplayAndAcceptsOneValidEvent() throws Exception {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView payment=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"signed-payment");
+        long timestamp=java.time.Instant.now().getEpochSecond();
+        PaymentWebhookController.WebhookRequest event=new PaymentWebhookController.WebhookRequest("signed-event",payment.providerReference(),null,
+                PaymentWebhookService.EventType.PAYMENT_SUCCEEDED,java.time.Instant.now());
+        String body="{\"eventId\":\"signed-event\",\"paymentReference\":\""+payment.providerReference()+"\",\"type\":\"PAYMENT_SUCCEEDED\",\"occurredAt\":\""+event.occurredAt()+"\"}";
+        String signature=webhookSignatureService.sign(event,timestamp);
+        mockMvc.perform(post("/api/webhooks/mock-payments").header("X-Wallet-Timestamp",timestamp).header("X-Wallet-Signature",signature)
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isOk());
+        mockMvc.perform(post("/api/webhooks/mock-payments").header("X-Wallet-Timestamp",timestamp).header("X-Wallet-Signature",signature)
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isOk()).andExpect(jsonPath("$.duplicate").value(true));
+        mockMvc.perform(post("/api/webhooks/mock-payments").header("X-Wallet-Timestamp",timestamp).header("X-Wallet-Signature","00")
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        long stale=timestamp-600;String staleSignature=webhookSignatureService.sign(event,stale);
+        mockMvc.perform(post("/api/webhooks/mock-payments").header("X-Wallet-Timestamp",stale).header("X-Wallet-Signature",staleSignature)
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions",Integer.class));
+    }
+
+    @Test
+    void loginRateLimitAndDurableProviderStateWork() {
+        String client="rate-test-"+java.util.UUID.randomUUID();
+        for(int i=0;i<10;i++)assertTrue(loginRateLimiter.allow(client));
+        assertFalse(loginRateLimiter.allow(client));
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView pending=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"durable-provider-ref");
+        assertEquals(MockPaymentProvider.Outcome.TIMEOUT,mockPaymentProvider.lookupPayment(pending.providerReference()));
+        mockPaymentProvider.resolvePayment(pending.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        assertEquals(MockPaymentProvider.Outcome.SUCCESS,new MockPaymentProvider(jdbcTemplate).lookupPayment(pending.providerReference()));
+    }
+
+    @Test
+    void outboxRetriesAfterFailureAndDatabaseLeaseAllowsOnlyOneInstance() throws Exception {
+        java.util.UUID event=outboxService.record(java.util.UUID.randomUUID(),"TEST_EVENT",java.util.Map.of("value",1));
+        localOutboxPublisher.failNextPublish();
+        assertEquals(0,outboxRelay.processBatch());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT attempt_count FROM outbox_events WHERE event_id=?",Integer.class,event));
+        assertNull(jdbcTemplate.queryForObject("SELECT published_at FROM outbox_events WHERE event_id=?",java.sql.Timestamp.class,event));
+        assertEquals(1,outboxRelay.processBatch());
+        assertNotNull(jdbcTemplate.queryForObject("SELECT published_at FROM outbox_events WHERE event_id=?",java.sql.Timestamp.class,event));
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM local_event_deliveries WHERE event_id=?",Integer.class,event));
+
+        String lease="lease-"+java.util.UUID.randomUUID();java.util.UUID ownerOne=java.util.UUID.randomUUID(),ownerTwo=java.util.UUID.randomUUID();
+        CountDownLatch ready=new CountDownLatch(2),start=new CountDownLatch(1);ExecutorService pool=Executors.newFixedThreadPool(2);
+        try{
+            Future<Boolean> a=pool.submit(()->{ready.countDown();start.await();return databaseLeaseService.acquire(lease,ownerOne,60);});
+            Future<Boolean> b=pool.submit(()->{ready.countDown();start.await();return databaseLeaseService.acquire(lease,ownerTwo,60);});
+            assertTrue(ready.await(5,TimeUnit.SECONDS));start.countDown();
+            assertNotEquals(a.get(10,TimeUnit.SECONDS),b.get(10,TimeUnit.SECONDS));
+        }finally{start.countDown();pool.shutdownNow();}
+    }
+
+    private AuthService.AuthResponse registerUser(String email) {
+        return authService.register(new AuthService.RegisterRequest("Integration Customer",email,"correct-horse-battery-staple"));
+    }
+    private String bearer(AuthService.AuthResponse user){return "Bearer "+user.accessToken();}
 
     private void runOpposingTransfers(CountDownLatch ready, CountDownLatch start,
                                       String sourceId, String destinationId, int count) {

@@ -13,13 +13,19 @@ public class PaymentReconciliationJob {
     private final JdbcTemplate jdbc;
     private final MockPaymentProvider provider;
     private final PaymentWebhookService webhooks;
+    private final DatabaseLeaseService leases;
+    private final UUID workerId=UUID.randomUUID();
 
-    public PaymentReconciliationJob(JdbcTemplate jdbc,MockPaymentProvider provider,PaymentWebhookService webhooks){
-        this.jdbc=jdbc;this.provider=provider;this.webhooks=webhooks;
+    public PaymentReconciliationJob(JdbcTemplate jdbc,MockPaymentProvider provider,PaymentWebhookService webhooks,DatabaseLeaseService leases){
+        this.jdbc=jdbc;this.provider=provider;this.webhooks=webhooks;this.leases=leases;
     }
 
     @Scheduled(fixedDelayString="${wallet.payment.reconciliation-delay-ms:60000}")
-    public void scheduledRun(){reconcilePending(Instant.now().minusSeconds(60));}
+    public void scheduledRun(){
+        if(!leases.acquire("wallet-payment-reconciliation",workerId,90))return;
+        try{reconcilePending(Instant.now().minusSeconds(60));}
+        finally{leases.release("wallet-payment-reconciliation",workerId);}
+    }
 
     /** Public cutoff makes the scheduled sweep deterministic in integration tests. */
     public int reconcilePending(Instant olderThan) {

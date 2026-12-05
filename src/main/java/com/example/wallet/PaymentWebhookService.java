@@ -18,8 +18,9 @@ public class PaymentWebhookService {
     private final JdbcTemplate jdbc;
     private final WalletService wallets;
     private final ObjectMapper mapper;
+    private final OutboxService outbox;
 
-    public PaymentWebhookService(JdbcTemplate jdbc,WalletService wallets,ObjectMapper mapper){this.jdbc=jdbc;this.wallets=wallets;this.mapper=mapper;}
+    public PaymentWebhookService(JdbcTemplate jdbc,WalletService wallets,ObjectMapper mapper,OutboxService outbox){this.jdbc=jdbc;this.wallets=wallets;this.mapper=mapper;this.outbox=outbox;}
 
     @Transactional
     public WebhookResult handle(Webhook event) {
@@ -97,6 +98,7 @@ public class PaymentWebhookService {
                 jdbc.update("UPDATE payment_refunds SET last_event_at=? WHERE id=?",dbTime(event.occurredAt()),refund.id);
         }
         jdbc.update("UPDATE payment_webhook_events SET processing_status=? WHERE event_id=?",processing,event.eventId());
+        outbox.record(attempt.id,"PAYMENT_WEBHOOK_"+processing,new WebhookAudit(event.eventId(),event.type(),processing,attempt.id,refund==null?null:refund.id));
         return new WebhookResult(false,processing,attempt.status,refund==null?null:refund.status);
     }
 
@@ -123,6 +125,7 @@ public class PaymentWebhookService {
 
     public record Webhook(String eventId,String paymentReference,UUID refundId,EventType type,Instant occurredAt) { }
     public record WebhookResult(boolean duplicate,String processingStatus,String paymentStatus,String refundStatus) { }
+    private record WebhookAudit(String eventId,EventType type,String processingStatus,UUID paymentAttemptId,UUID refundId) { }
     public enum EventType { PAYMENT_SUCCEEDED,PAYMENT_FAILED,REFUND_SUCCEEDED,REFUND_FAILED }
     private record EventRecord(String hash,String status) { }
     private static class Attempt {final UUID id,invoiceId;final String providerReference;final long amount;String status;final Instant lastEventAt;Attempt(UUID id,UUID invoiceId,String ref,long amount,String status,Instant at){this.id=id;this.invoiceId=invoiceId;this.providerReference=ref;this.amount=amount;this.status=status;this.lastEventAt=at;}}
