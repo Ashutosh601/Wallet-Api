@@ -6,7 +6,7 @@
 - Billing, invoice lifecycle, durable simulated provider outcomes, payment/refund webhook state and recovery from provider success followed by local rollback are covered by PostgreSQL integration tests.
 - JWT/BCrypt, customer/admin authorization, wallet ownership, HMAC webhook validation, event replay/payload checks, local outbox retry, database lease contention and outbox consumer deduplication have automated coverage.
 - Swagger/OpenAPI generation, health/metrics access control, correlation ID propagation, structured JSON logs and financial metric recording have PostgreSQL-backed MockMvc coverage.
-- Docker Compose, GitHub Actions, Postman, Mermaid architecture/data diagrams, a repeat-concurrency script, a standard-library HTTP load script and interview documentation are present. Docker deployment and the load script have not yet been run locally.
+- Docker Compose, GitHub Actions, Postman, Mermaid architecture/data diagrams, a repeat-concurrency script, a standard-library HTTP load script and interview documentation are present. The HTTP load script was executed once; Docker deployment has not been run locally.
 
 ## Infrastructure and verification record
 
