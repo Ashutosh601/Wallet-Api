@@ -6,19 +6,17 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.utility.DockerImageName;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
-@Testcontainers(disabledWithoutDocker=true)
+@EnabledIfEnvironmentVariable(named="WALLET_TEST_REDIS_HOST",matches=".+")
 class RedisInfrastructureIntegrationTest {
-    @Container static final GenericContainer<?> REDIS=new GenericContainer<>(DockerImageName.parse("redis:7-alpine")).withExposedPorts(6379);
+    private static final String REDIS_HOST=System.getenv("WALLET_TEST_REDIS_HOST");
+    private static final int REDIS_PORT=Integer.parseInt(System.getenv().getOrDefault("WALLET_TEST_REDIS_PORT","6379"));
     private LettuceConnectionFactory factory;
 
     @AfterEach void close(){if(factory!=null)factory.destroy();}
@@ -37,7 +35,7 @@ class RedisInfrastructureIntegrationTest {
     }
 
     private StringRedisTemplate template(){
-        RedisStandaloneConfiguration config=new RedisStandaloneConfiguration(REDIS.getHost(),REDIS.getFirstMappedPort());
+        RedisStandaloneConfiguration config=new RedisStandaloneConfiguration(REDIS_HOST,REDIS_PORT);
         factory=new LettuceConnectionFactory(config);factory.afterPropertiesSet();
         StringRedisTemplate template=new StringRedisTemplate(factory);template.afterPropertiesSet();return template;
     }

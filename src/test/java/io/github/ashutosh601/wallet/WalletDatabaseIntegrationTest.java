@@ -1,6 +1,5 @@
 package io.github.ashutosh601.wallet;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.RepeatedTest;
@@ -19,17 +18,17 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.time.LocalDate;
+import java.net.URI;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -38,14 +37,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties={"wallet.outbox.initial-delay-ms=3600000","wallet.payment.reconciliation-delay-ms=3600000",
+        "wallet.payment.reconciliation-max-attempts=12",
         "wallet.security.jwt-secret=phase4-test-jwt-secret-0123456789-abcdef-123456",
         "wallet.security.webhook-secret=phase4-webhook-secret-0123456789-abcdef-098765"})
 @AutoConfigureMockMvc
 class WalletDatabaseIntegrationTest {
-    private static final String EXTERNAL_DATABASE_URL = setting("WALLET_TEST_DATABASE_URL", "wallet.test.database.url");
-    private static final String EXTERNAL_DATABASE_USERNAME = setting("WALLET_TEST_DATABASE_USERNAME", "wallet.test.database.username");
-    private static final String EXTERNAL_DATABASE_PASSWORD = setting("WALLET_TEST_DATABASE_PASSWORD", "wallet.test.database.password");
-    private static final PostgreSQLContainer POSTGRES = startContainerWhenNoExternalDatabaseIsConfigured();
+    private static final String EXTERNAL_DATABASE_URL = requiredTestDatabaseUrl();
+    private static final String EXTERNAL_DATABASE_USERNAME = requiredTestDatabaseUsername();
+    private static final String EXTERNAL_DATABASE_PASSWORD = requiredSetting("WALLET_TEST_DATABASE_PASSWORD", "wallet.test.database.password");
 
     @Autowired
     private WalletService walletService;
@@ -82,29 +81,17 @@ class WalletDatabaseIntegrationTest {
 
     @DynamicPropertySource
     static void registerDatabaseProperties(DynamicPropertyRegistry registry) {
-        if (EXTERNAL_DATABASE_URL != null) {
-            registry.add("spring.datasource.url", () -> EXTERNAL_DATABASE_URL);
-            registry.add("spring.datasource.username", () -> EXTERNAL_DATABASE_USERNAME);
-            registry.add("spring.datasource.password", () -> EXTERNAL_DATABASE_PASSWORD);
-        } else {
-            registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-            registry.add("spring.datasource.username", POSTGRES::getUsername);
-            registry.add("spring.datasource.password", POSTGRES::getPassword);
-        }
-    }
-
-    @AfterAll
-    static void stopContainer() {
-        if (POSTGRES != null) {
-            POSTGRES.stop();
-        }
+        registry.add("spring.datasource.url", () -> EXTERNAL_DATABASE_URL);
+        registry.add("spring.datasource.username", () -> EXTERNAL_DATABASE_USERNAME);
+        registry.add("spring.datasource.password", () -> EXTERNAL_DATABASE_PASSWORD);
     }
 
     @BeforeEach
     void clearDatabase() {
         jdbcTemplate.execute("TRUNCATE reconciliation_batches, payment_webhook_events, payment_refunds, payment_attempts, " +
                 "invoices, billing_customers, wallet_owners, app_users, mock_provider_operations, " +
-                "local_event_deliveries, event_consumer_receipts, outbox_events, payment_reconciliation_leases, ledger_entries, " +
+                "local_event_deliveries, event_consumer_receipts, outbox_events, payment_reconciliation_tasks, " +
+                "payment_reconciliation_leases, ledger_entries, " +
                 "ledger_transactions, idempotency_records, wallet_transactions, wallet_accounts CASCADE");
         jdbcTemplate.update("INSERT INTO ledger_accounts(id, wallet_id, account_type) VALUES (?, NULL, 'EXTERNAL_CLEARING') " +
                         "ON CONFLICT (id) DO NOTHING", LedgerWriter.CLEARING_ACCOUNT);
@@ -489,6 +476,86 @@ class WalletDatabaseIntegrationTest {
     }
 
     @Test
+    void uncertainPaymentOutcomeIsPersistedRetriedWithBackoffAndSettledExactlyOnce() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView pending=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"persistent-reconciliation-key");
+
+        assertEquals(0,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        UUID taskId=jdbcTemplate.queryForObject("SELECT task_id FROM payment_reconciliation_tasks WHERE operation_type='PAYMENT' AND operation_id=?",UUID.class,pending.id());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT attempt_count FROM payment_reconciliation_tasks WHERE task_id=?",Integer.class,taskId));
+        assertEquals("PENDING",jdbcTemplate.queryForObject("SELECT status FROM payment_reconciliation_tasks WHERE task_id=?",String.class,taskId));
+        assertTrue(jdbcTemplate.queryForObject("""
+                SELECT next_attempt_at >= last_attempt_at + INTERVAL '5 seconds'
+                   AND next_attempt_at <= last_attempt_at + INTERVAL '6 seconds'
+                FROM payment_reconciliation_tasks WHERE task_id=?
+                """,Boolean.class,taskId));
+        assertEquals(0,walletService.getWallet(fixture.wallet.id()).balancePaise());
+
+        mockPaymentProvider.resolvePayment(pending.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        jdbcTemplate.update("UPDATE payment_reconciliation_tasks SET next_attempt_at=CURRENT_TIMESTAMP WHERE task_id=?",taskId);
+        assertEquals(1,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        assertEquals("RESOLVED",jdbcTemplate.queryForObject("SELECT status FROM payment_reconciliation_tasks WHERE task_id=?",String.class,taskId));
+        assertEquals(2,jdbcTemplate.queryForObject("SELECT attempt_count FROM payment_reconciliation_tasks WHERE task_id=?",Integer.class,taskId));
+        assertTrue(jdbcTemplate.queryForObject("SELECT last_fencing_token > 0 FROM payment_reconciliation_tasks WHERE task_id=?",Boolean.class,taskId));
+        assertEquals("SUCCEEDED",billingService.payment(pending.id()).status());
+        assertEquals(500,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions WHERE transaction_type='DEPOSIT'",Integer.class));
+        assertEquals(0,jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM (SELECT ledger_transaction_id FROM ledger_entries GROUP BY ledger_transaction_id
+                HAVING count(*)<>2 OR sum(amount_paise) FILTER(WHERE entry_type='DEBIT')<>
+                       sum(amount_paise) FILTER(WHERE entry_type='CREDIT')) unbalanced
+                """,Integer.class));
+    }
+
+    @Test
+    void unresolvedPaymentStopsAtRetryLimitAndRemainsAvailableForManualReview() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView pending=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.TIMEOUT,"bounded-reconciliation-key");
+        UUID taskId=null;
+        for(int attempt=1;attempt<=12;attempt++) {
+            if(taskId!=null) jdbcTemplate.update("UPDATE payment_reconciliation_tasks SET next_attempt_at=CURRENT_TIMESTAMP WHERE task_id=?",taskId);
+            assertEquals(0,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+            taskId=jdbcTemplate.queryForObject("SELECT task_id FROM payment_reconciliation_tasks WHERE operation_type='PAYMENT' AND operation_id=?",UUID.class,pending.id());
+            assertEquals(attempt,jdbcTemplate.queryForObject("SELECT attempt_count FROM payment_reconciliation_tasks WHERE task_id=?",Integer.class,taskId));
+            if(attempt<12) {
+                long expectedBackoffSeconds=Math.min(3600,5L << (attempt-1));
+                assertTrue(jdbcTemplate.queryForObject("""
+                        SELECT next_attempt_at >= last_attempt_at + (? * INTERVAL '1 second')
+                        FROM payment_reconciliation_tasks WHERE task_id=?
+                        """,Boolean.class,expectedBackoffSeconds,taskId));
+            }
+        }
+        assertEquals("MANUAL_REVIEW",jdbcTemplate.queryForObject("SELECT status FROM payment_reconciliation_tasks WHERE task_id=?",String.class,taskId));
+        assertEquals("Provider outcome could not be confirmed",jdbcTemplate.queryForObject("SELECT last_error FROM payment_reconciliation_tasks WHERE task_id=?",String.class,taskId));
+        assertEquals("PENDING",billingService.payment(pending.id()).status());
+        assertEquals(0,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        mockPaymentProvider.resolvePayment(pending.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        assertEquals(0,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        assertEquals("PENDING",billingService.payment(pending.id()).status());
+    }
+
+    @Test
+    void uncertainRefundOutcomeIsRetriedWithoutDuplicateLedgerEffects() {
+        BillingFixture fixture=billingFixture();
+        BillingService.PaymentView payment=billingService.initiatePayment(fixture.invoice.id(),MockPaymentProvider.Outcome.SUCCESS,"refund-reconciliation-payment");
+        BillingService.RefundView refund=billingService.refund(payment.id(),
+                new BillingService.NewRefund(100,MockPaymentProvider.Outcome.TIMEOUT),"persistent-refund-reconciliation-key");
+        assertEquals(0,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        UUID taskId=jdbcTemplate.queryForObject("SELECT task_id FROM payment_reconciliation_tasks WHERE operation_type='REFUND' AND operation_id=?",UUID.class,refund.id());
+        assertEquals(1,jdbcTemplate.queryForObject("SELECT attempt_count FROM payment_reconciliation_tasks WHERE task_id=?",Integer.class,taskId));
+        assertEquals("PENDING",billingService.refundView(refund.id()).status());
+
+        mockPaymentProvider.resolveRefund(refund.providerReference(),MockPaymentProvider.Outcome.SUCCESS);
+        jdbcTemplate.update("UPDATE payment_reconciliation_tasks SET next_attempt_at=CURRENT_TIMESTAMP WHERE task_id=?",taskId);
+        assertEquals(1,paymentReconciliationJob.reconcilePending(java.time.Instant.now().plusSeconds(5)));
+        assertEquals("RESOLVED",jdbcTemplate.queryForObject("SELECT status FROM payment_reconciliation_tasks WHERE task_id=?",String.class,taskId));
+        assertEquals("REFUNDED",billingService.refundView(refund.id()).status());
+        assertEquals(400,walletService.getWallet(fixture.wallet.id()).balancePaise());
+        assertEquals(2,jdbcTemplate.queryForObject("SELECT count(*) FROM wallet_transactions",Integer.class));
+        assertEquals(4,jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries",Integer.class));
+    }
+
+    @Test
     void billingAndPaymentEndpointsCreateAndSettleInvoiceOverHttp() throws Exception {
         String registerJson=mockMvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"displayName\":\"Example Customer\",\"email\":\"phase4-example@example.test\",\"password\":\"valid-strong-password-42\"}"))
@@ -595,6 +662,28 @@ class WalletDatabaseIntegrationTest {
             assertTrue(ready.await(5,TimeUnit.SECONDS));start.countDown();
             assertNotEquals(a.get(10,TimeUnit.SECONDS),b.get(10,TimeUnit.SECONDS));
         }finally{start.countDown();pool.shutdownNow();}
+    }
+
+    @Test
+    void leaseRenewalAndFencingPreventAnExpiredOwnerFromReleasingOrUsingNewLease() {
+        String leaseName="fenced-lease-"+java.util.UUID.randomUUID();
+        java.util.UUID firstOwner=java.util.UUID.randomUUID(),secondOwner=java.util.UUID.randomUUID();
+        DatabaseLeaseService.Lease first=databaseLeaseService.acquireLease(leaseName,firstOwner,30).orElseThrow();
+        assertTrue(databaseLeaseService.renew(first));
+        assertTrue(jdbcTemplate.queryForObject("SELECT lease_until>CURRENT_TIMESTAMP+INTERVAL '20 seconds' FROM payment_reconciliation_leases WHERE lease_name=?",Boolean.class,leaseName));
+
+        jdbcTemplate.update("UPDATE payment_reconciliation_leases SET lease_until=CURRENT_TIMESTAMP-INTERVAL '1 second' WHERE lease_name=?",leaseName);
+        DatabaseLeaseService.Lease second=databaseLeaseService.acquireLease(leaseName,secondOwner,30).orElseThrow();
+        assertTrue(second.fencingToken()>first.fencingToken());
+        assertFalse(databaseLeaseService.renew(first));
+        assertFalse(databaseLeaseService.release(first));
+        assertFalse(Boolean.TRUE.equals(new TransactionTemplate(transactionManager).execute(status->databaseLeaseService.lockIfCurrent(first))));
+        assertFalse(databaseLeaseService.acquireLease(leaseName,java.util.UUID.randomUUID(),30).isPresent());
+        assertTrue(Boolean.TRUE.equals(new TransactionTemplate(transactionManager).execute(status->databaseLeaseService.lockIfCurrent(second))));
+        assertTrue(databaseLeaseService.release(second));
+        DatabaseLeaseService.Lease third=databaseLeaseService.acquireLease(leaseName,firstOwner,30).orElseThrow();
+        assertTrue(third.fencingToken()>second.fencingToken());
+        assertTrue(databaseLeaseService.release(third));
     }
 
     @Test
@@ -708,13 +797,37 @@ class WalletDatabaseIntegrationTest {
 
     private record BillingFixture(Wallet wallet,BillingService.CustomerView customer,BillingService.InvoiceView invoice) { }
 
-    private static PostgreSQLContainer startContainerWhenNoExternalDatabaseIsConfigured() {
-        if (EXTERNAL_DATABASE_URL != null) {
-            return null;
+    private static String requiredTestDatabaseUrl() {
+        String url = requiredSetting("WALLET_TEST_DATABASE_URL", "wallet.test.database.url");
+        if (!url.startsWith("jdbc:postgresql://")) {
+            throw new IllegalStateException("WALLET_TEST_DATABASE_URL must be a local PostgreSQL JDBC URL");
         }
-        PostgreSQLContainer container = new PostgreSQLContainer("postgres:17.9-alpine");
-        container.start();
-        return container;
+        URI uri = URI.create(url.substring("jdbc:".length()));
+        String host = uri.getHost();
+        String database = uri.getPath() == null ? "" : uri.getPath().replaceFirst("^/", "");
+        if (!("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host) || "::1".equals(host))) {
+            throw new IllegalStateException("Wallet integration tests may only connect to local PostgreSQL");
+        }
+        if (!database.matches("wallet_api_[a-z0-9_]+_test")) {
+            throw new IllegalStateException("The PostgreSQL integration database must use a dedicated wallet_api_*_test name");
+        }
+        return url;
+    }
+
+    private static String requiredTestDatabaseUsername() {
+        String username = requiredSetting("WALLET_TEST_DATABASE_USERNAME", "wallet.test.database.username");
+        if (!username.matches("wallet_api_[a-z0-9_]+_test_role")) {
+            throw new IllegalStateException("The PostgreSQL integration suite requires a dedicated wallet_api_*_test_role user");
+        }
+        return username;
+    }
+
+    private static String requiredSetting(String environmentName, String systemPropertyName) {
+        String value = setting(environmentName, systemPropertyName);
+        if (value == null) {
+            throw new IllegalStateException(environmentName + " must be set for the PostgreSQL integration suite");
+        }
+        return value;
     }
 
     private static String setting(String environmentName, String systemPropertyName) {

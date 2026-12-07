@@ -1,9 +1,9 @@
 name: CI
 on:
   push:
-    branches: [main, advanced-wallet]
+    branches: [main, advanced-wallet, advanced-backend]
   pull_request:
-    branches: [main, advanced-wallet]
+    branches: [main, advanced-wallet, advanced-backend]
   workflow_dispatch:
 
 jobs:
@@ -11,17 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: wallet_test
-          POSTGRES_USER: wallet_test
-          POSTGRES_PASSWORD: wallet_test
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U wallet_test -d wallet_test"
-          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -29,11 +18,22 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - name: Provision native PostgreSQL test database
+        run: |
+          sudo systemctl start postgresql.service
+          TEST_DB_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$TEST_DB_PASSWORD"
+          echo "WALLET_TEST_DATABASE_PASSWORD=$TEST_DB_PASSWORD" >> "$GITHUB_ENV"
+          export TEST_DB_PASSWORD
+          sudo --preserve-env=TEST_DB_PASSWORD -u postgres psql --set=ON_ERROR_STOP=1 <<'SQL'
+          \getenv test_password TEST_DB_PASSWORD
+          SELECT format('CREATE ROLE wallet_api_ci_test_role LOGIN PASSWORD %L', :'test_password') \gexec
+          CREATE DATABASE wallet_api_ci_test OWNER wallet_api_ci_test_role;
+          SQL
       - name: Verify tests
         env:
-          WALLET_TEST_DATABASE_URL: jdbc:postgresql://localhost:5432/wallet_test
-          WALLET_TEST_DATABASE_USERNAME: wallet_test
-          WALLET_TEST_DATABASE_PASSWORD: wallet_test
-        run: chmod +x mvnw && ./mvnw --batch-mode --no-transfer-progress verify
-      - name: Build container image
-        run: docker build --tag wallet-api:ci .
+          WALLET_TEST_DATABASE_URL: jdbc:postgresql://localhost:5432/wallet_api_ci_test
+          WALLET_TEST_DATABASE_USERNAME: wallet_api_ci_test_role
+        run: |
+          chmod +x mvnw
+          ./mvnw --batch-mode --no-transfer-progress verify

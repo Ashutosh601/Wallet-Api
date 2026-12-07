@@ -31,8 +31,8 @@ The wallet balance is a query-friendly projection. Every financial write posts m
 ## Technology
 
 - Java 21, Spring Boot 3.5, Spring MVC, Spring Security, Spring Data JPA
-- PostgreSQL 17+, Flyway migrations V1–V5
-- JUnit 5, Mockito, PostgreSQL integration tests, Testcontainers for optional infrastructure tests
+- PostgreSQL 17+, Flyway migrations V1–V6
+- JUnit 5, Mockito, native PostgreSQL integration tests, optional Redis/Kafka tests against configured native services
 - Springdoc OpenAPI, Actuator, Micrometer/Prometheus
 - Optional Redis for shared login throttling and immutable reconciliation report caching
 - Optional Kafka publisher and idempotent event receipt consumer
@@ -85,6 +85,9 @@ Flyway applies additive migrations. Hibernate validates the schema and does not 
 | `WALLET_KAFKA_BOOTSTRAP_SERVERS` | Kafka broker list | `localhost:9092` |
 | `WALLET_KAFKA_TOPIC` | Outbox topic | `wallet-events` |
 | `WALLET_DB_POOL_SIZE` | Maximum JDBC pool size | `20` |
+| `WALLET_PAYMENT_RECONCILIATION_MAX_ATTEMPTS` | Provider status checks before manual review | `8` |
+| `WALLET_PAYMENT_RECONCILIATION_INITIAL_BACKOFF_SECONDS` | First retry delay | `5` |
+| `WALLET_PAYMENT_RECONCILIATION_MAX_BACKOFF_SECONDS` | Maximum retry delay | `3600` |
 
 The checked-in `.env.example` contains placeholders only. Use a secret manager and managed services for production deployments.
 
@@ -142,6 +145,8 @@ Swagger UI is available at `/swagger-ui/index.html`; the OpenAPI document is `/v
 - Transfers lock accounts in ascending UUID order. `wallet_accounts.version` provides optimistic stale-write detection on entity updates.
 - Ledger postings contain balanced debit/credit entries; checked arithmetic and PostgreSQL constraints prevent invalid amounts, negative balances and overflow.
 - The provider simulator persists acceptance separately to exercise the external-side-effect/local-rollback case. The same idempotency key makes retry recovery deterministic.
+- Unknown payment and refund outcomes create durable reconciliation tasks. The job performs up to 8 status checks with exponential backoff starting at 5 seconds and capped at 1 hour, then marks unresolved tasks `MANUAL_REVIEW` without changing pending financial state. There is not yet an operator-facing manual recovery endpoint.
+- Reconciliation leases carry monotonically increasing fencing tokens and are renewed before and after provider lookups. A worker locks and verifies its current lease in the transaction that records a provider result, preventing an expired worker from applying stale work.
 - Business transactions append to `outbox_events`. The relay claims with `FOR UPDATE SKIP LOCKED`, publishes after commit, and retries with capped exponential backoff. A process-local circuit breaker pauses repeated transport failures.
 - Outbox delivery is at least once. The Kafka receipt consumer deduplicates by event UUID and payload hash. `CompletableFuture` producer acknowledgements have a bounded timeout.
 - Scheduled payment reconciliation uses a PostgreSQL lease. Redis can share login rate limits across instances and cache immutable reconciliation reports; wallet balances are always read from PostgreSQL.
@@ -150,25 +155,42 @@ Swagger UI is available at `/swagger-ui/index.html`; the OpenAPI document is `/v
 
 Use Java 21 and a dedicated disposable PostgreSQL test database. Test setup truncates tables; never point the test configuration at application or production data.
 
+For a new local test database, first check that the names are unused, then create a dedicated role and database from an interactive `psql` session. The `-W` option prompts for the admin password without echoing it, and `\password` does the same for the test-role password. Do not put passwords in SQL, shell history, or source files.
+
 ```powershell
-$env:WALLET_TEST_DATABASE_URL = 'jdbc:postgresql://localhost:5432/wallet_test'
-$env:WALLET_TEST_DATABASE_USERNAME = 'wallet_test'
-$env:WALLET_TEST_DATABASE_PASSWORD = '<test-password>'
-.\mvnw.cmd verify
+$psql = 'C:\Program Files\PostgreSQL\17\bin\psql.exe'
+& $psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -W
 ```
 
-When Docker is available, Testcontainers supplies PostgreSQL, Redis and Kafka test dependencies. Without Docker, set the test database variables to run the PostgreSQL suite locally. GitHub Actions runs Java 21 verification against PostgreSQL and builds the Docker image.
+At the `postgres=#` prompt, run the existence checks. Continue only if both return no rows; otherwise choose unused names.
 
-The final clean verification on 2026-12-05 reported **43 test executions: 40 passed, 0 failed, 0 errored, 3 skipped**. The skipped cases were Redis (2) and Kafka (1) Testcontainers tests because Docker was unavailable. The PostgreSQL migrations and database integration scenarios ran against a fresh isolated PostgreSQL 17.9 cluster. The report is generated at `target/site/jacoco/index.html`.
+```sql
+SELECT datname FROM pg_database WHERE datname = 'wallet_api_codex_20261207_test';
+SELECT rolname FROM pg_roles WHERE rolname = 'wallet_api_codex_20261207_test_role';
+CREATE ROLE wallet_api_codex_20261207_test_role LOGIN;
+\password wallet_api_codex_20261207_test_role
+CREATE DATABASE wallet_api_codex_20261207_test OWNER wallet_api_codex_20261207_test_role;
+\q
+```
 
-The standard-library load script is [`scripts/load-test.py`](scripts/load-test.py). One local run against the packaged service used 40 concurrent transfers with 32 workers: 40 succeeded, throughput was 20.45 requests/second, p50 1,352.13 ms, p95 1,570.12 ms, and the total remained 40 paise. This single-machine sample is not a capacity benchmark; see [`docs/load-test-sample.json`](docs/load-test-sample.json). [`scripts/repeat-concurrency.ps1`](scripts/repeat-concurrency.ps1) runs the deterministic locking tests repeatedly.
+```powershell
+.\scripts\verify-local-postgres.ps1 -DatabaseName wallet_api_codex_20261207_test -DatabaseUser wallet_api_codex_20261207_test_role
+```
+
+The PowerShell wrapper prompts for the dedicated role's password with hidden input, exposes it only to the Maven process, and clears it afterward. The PostgreSQL integration suite requires a local JDBC URL whose database name ends in `_test`; it rejects non-local hosts and unsafe database names before truncating test tables. Use a dedicated PostgreSQL role with access only to that database. The suite uses the installed PostgreSQL service directly and does not start containers. Optional Redis tests run only when `WALLET_TEST_REDIS_HOST` is set; the optional Kafka test runs only when `WALLET_TEST_KAFKA_BOOTSTRAP_SERVERS` is set. GitHub Actions runs Java 21 verification against the runner's installed PostgreSQL service. No Docker image is built in CI.
+
+The clean Maven verification completed on **2026-12-07** with **47 test executions: 44 passed, 0 failed, 0 errored, and 3 skipped** in 2 minutes 21 seconds. The skips are environment-gated infrastructure tests: two Redis tests skipped because `WALLET_TEST_REDIS_HOST` was unset, and one Kafka test skipped because `WALLET_TEST_KAFKA_BOOTSTRAP_SERVERS` was unset. PostgreSQL integration tests ran against the isolated local test database. This verifies the current `advanced-backend` checkout; the Surefire reports are under `target/surefire-reports`.
+
+JaCoCo 0.8.13 analyzed 121 classes. Aggregate coverage was **82.9% instructions**, **84.72% lines**, **60.1% branches**, **81.59% methods**, and **80.17% classes**. The generated report is at `target/site/jacoco/index.html`. These percentages describe this test run and do not imply coverage of the optional Redis or Kafka integrations.
+
+The standard-library load script is [`scripts/load-test.py`](scripts/load-test.py). The successful Maven run exercised HTTP registration, wallet, billing/payment, authentication/ownership, health, OpenAPI, and access-controlled metrics paths, plus concurrent ledger and balance invariants. No packaged-service load run was performed for this verification because no local API process was running on port 8080. The earlier 40-request sample in [`docs/load-test-sample.json`](docs/load-test-sample.json) is historical and must not be treated as a current performance result. [`scripts/repeat-concurrency.ps1`](scripts/repeat-concurrency.ps1) can repeat the deterministic database concurrency tests when the isolated test database environment variables are set.
 
 ## Operations and limitations
 
-- Docker Compose provides a single-node local stack. It was not run in the development environment used for the recorded tests.
-- Redis cache/rate limiting and Kafka transport have Testcontainers tests but those tests were skipped locally because Docker was unavailable. Broker/cache production failure modes need infrastructure-specific validation.
+- Docker Compose provides an optional single-node local stack. It was not run in the development environment used for the recorded tests. GitHub Actions uses the runner's PostgreSQL service and does not build a container image.
+- Redis cache/rate limiting and Kafka transport require separately configured native test services; those optional tests are skipped when their endpoint variables are absent. Broker/cache production failure modes need infrastructure-specific validation.
 - The simulated payment provider shares the PostgreSQL server and is not a real gateway. The independent provider transaction needs a second pooled connection; the pool defaults to 20 and should be sized for payment concurrency.
-- Reconciliation leases expire after 90 seconds without renewal or a fencing token. A job exceeding the lease duration could overlap a later instance.
+- A reconciliation task that reaches `MANUAL_REVIEW` requires operator investigation; there is not yet a recovery endpoint in the API.
 - Outbox retries are durable, but the circuit breaker is process-local and there is no dead-letter administration interface. Consumers must remain idempotent.
 - JWT revocation/rotation, MFA, multi-currency, PCI data, tax compliance and operational key management are outside the implementation.
 - No automated CVE database scan has been run. Maven and GitHub Actions dependency updates are configured through Dependabot.
@@ -179,4 +201,4 @@ Maintained by **Ashutosh Verma** (`@Ashutosh601`). Git commit authorship is pres
 
 No `LICENSE` file is included, so this repository does not grant reuse rights by default. Add an explicit license before redistributing or incorporating the code elsewhere.
 
-Acknowledgments: the project builds on Spring Boot, PostgreSQL, Flyway, Spring Security, Spring Kafka, Spring Data Redis, Springdoc, Micrometer and Testcontainers. Their names and trademarks belong to their respective owners; dependency versions are listed in `pom.xml`.
+Acknowledgments: the project builds on Spring Boot, PostgreSQL, Flyway, Spring Security, Spring Kafka, Spring Data Redis, Springdoc and Micrometer. Their names and trademarks belong to their respective owners; dependency versions are listed in `pom.xml`.
